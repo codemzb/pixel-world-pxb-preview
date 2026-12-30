@@ -1,33 +1,45 @@
-// gzip.h
-//
-// gzip decompression helper. Uses miniz (single-file, public domain).
-// PXB files are gzip (deflate) streams; miniz's zlib-compatible inflater with
-// windowBits = 16 + MAX_WBITS auto-detects the gzip wrapper.
-//
+// gzip.h - gzip header validation and incremental (streaming) DEFLATE inflater.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
 namespace pxb {
 
-// Decompress a gzip/zlib buffer into raw bytes.
-// Returns empty vector on failure. Never throws.
-std::vector<uint8_t> gzip_decompress(const uint8_t* data, size_t size);
-
-inline std::vector<uint8_t> gzip_decompress(const std::vector<uint8_t>& in) {
-    if (in.empty()) return {};
-    return gzip_decompress(in.data(), in.size());
-}
-
-// Quick check: does this buffer begin with the gzip magic (1f 8b 08)?
 bool is_gzip(const uint8_t* data, size_t size);
 
-// Parse the gzip member header and return the byte offset of the raw DEFLATE
-// stream, or 0 on any malformation / truncation. Single source of truth for the
-// header-skip logic, shared by the one-shot decompressor (gzip_decompress) and
-// the incremental GzipInflater (gzip_partial.cpp). Every field read is
-// bounds-checked so a crafted/truncated header can never read past the buffer.
+// Byte offset of the raw DEFLATE stream past the gzip header, or 0 on error.
 size_t gzip_deflate_offset(const uint8_t* data, size_t size);
+
+class GzipInflater {
+public:
+    explicit GzipInflater(size_t max_out = (size_t)1 << 30);
+    ~GzipInflater();
+
+    bool init(const uint8_t* data, size_t size);
+
+    // Inflate until out_size() >= wanted or stream ends; returns true only if
+    // no error occurred and at least `wanted` bytes were produced.
+    bool inflate_until(size_t wanted);
+    bool inflate_more(size_t extra = (1u << 16));
+    bool inflate_all();
+
+    bool finished() const { return finished_; }
+    bool failed() const { return failed_; }
+    const std::vector<uint8_t>& out() const { return out_; }
+    size_t out_size() const { return out_.size(); }
+
+private:
+    bool pump(size_t target);
+
+    void* strm_ = nullptr;   // mz_stream*, opaque to avoid leaking miniz.h macros
+    bool inited_ = false;
+    bool finished_ = false;
+    bool failed_ = false;
+    std::vector<uint8_t> out_;
+    size_t cap_ = 0;
+    size_t max_out_;
+};
 
 } // namespace pxb

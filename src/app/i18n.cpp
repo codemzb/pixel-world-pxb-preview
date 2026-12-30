@@ -4,8 +4,7 @@
 #include "i18n.h"
 
 #include <cstddef>
-#include <string>
-#include <vector>
+#include <iterator>
 
 namespace pxb {
 
@@ -40,12 +39,11 @@ static const char* kZh[] = {
     "注册成功。\n\n双击 .pxb 将用 PXB Preview 打开（仅当前用户）。\n资源管理器缩略图需管理员权限：如未显示，请以管理员身份运行后重新注册一次。",
     "已取消当前用户的注册（双击 .pxb 不再用本程序打开）。\n系统级缩略图若此前由管理员安装，需以管理员身份运行后再取消注册一次。",
     "操作失败：\n",
-    "未提升权限，已取消操作。",
     // panels
     "信息内容", "帧", "图层",
     // preview empty states
     "未加载文件。", "双击 .pxb、或将文件拖入窗口，", "或使用 文件 > 打开。滚轮缩放。",
-    "此文件无预览图像。",
+    "此文件无预览图像。", "打开 .pxb 文件…",
     "适应",
     // playback
     "播放", "暂停", "停止", "帧 %d",
@@ -66,7 +64,7 @@ static const char* kZh[] = {
     "就绪", "不是 .pxb 文件：", "打开失败：",
     "已加载 %s | %d 帧, %d 图层", "未知错误", "缓存 %zu/%zu ~%zuMB",
     // about
-    "关于", "PXB Preview", "版本 %s", "官网", "打开官网",
+    "关于", "版本 %s", "官网", "打开官网",
     "版权", "作者", "许可证", "MIT",
     "SDL3 + Dear ImGui + OpenGL 2.1",
     "构建于 %s", "关闭",
@@ -76,17 +74,19 @@ static const char* kZh[] = {
     "视图", "文件列表", "信息与图层", "鸟瞰地图", "鸟瞰",
     // theme
     "主题", "跟随系统", "深色", "亮色",
+    // spatial 2.5D/3D viewer
+    "等轴", "正", "背", "左", "右", "顶",
+    "透视", "正交", "光照", "原色", "网格",
+    "左键旋转 · 右键/Shift 平移 · 滚轮缩放 · 双击适应",
+    "体素数", "起稿平面",
+    "提示：取消勾选的图层会从 3D/2.5D 视图中实时隐藏。",
+    "2D", "2.5D", "3D",
+    "2D 视图 (F1)", "2.5D 视图 (F2)", "3D 视图 (F3)",
+    "左键平移 · 滚轮缩放 · 双击适应",
 };
 
-// Every Simplified-Chinese UI string. The font loader merges these into its
-// glyph set so every string the UI can produce has atlas glyphs — new strings
-// added to kZh are picked up automatically (i18n is the single source of UI
-// text, see AGENTS §8).
-std::vector<std::string> zh_strings() {
-    std::vector<std::string> out;
-    out.reserve(std::size(kZh));
-    for (const char* s : kZh) out.emplace_back(s);
-    return out;
+std::pair<const char* const*, size_t> zh_strings() {
+    return {kZh, std::size(kZh)};
 }
 
 static const char* kEn[] = {
@@ -118,12 +118,12 @@ static const char* kEn[] = {
     "Registered.\n\nDouble-clicking .pxb opens PXB Preview (current user only).\nExplorer thumbnails need admin: if missing, run as administrator and re-register.",
     "Removed the current-user association (double-click no longer opens this app).\nIf a machine-wide thumbnail was installed by an admin, run as administrator and unregister again.",
     "Operation failed:\n",
-    "Elevation was declined; cancelled.",
     // panels
     "Info", "Frames", "Layers",
     // preview empty states
     "No file loaded.", "Double-click a .pxb, or drag & drop one here,",
     "or use File > Open. Wheel = zoom.", "This file has no preview image.",
+    "Open .pxb File...",
     "Fit",
     // playback
     "Play", "Pause", "Stop", "Frame %d",
@@ -145,7 +145,7 @@ static const char* kEn[] = {
     "Loaded %s | %d frame(s), %d layer(s)", "unknown error",
     "Cache %zu/%zu ~%zuMB",
     // about
-    "About", "PXB Preview", "Version %s", "Homepage", "Open website",
+    "About", "Version %s", "Homepage", "Open website",
     "Copyright", "Author", "License", "MIT",
     "SDL3 + Dear ImGui + OpenGL 2.1",
     "Built %s", "Close",
@@ -155,6 +155,15 @@ static const char* kEn[] = {
     "View", "File List", "Info & Layers", "Minimap", "Overview",
     // theme
     "Theme", "Follow system", "Dark", "Light",
+    // spatial 2.5D/3D viewer
+    "Iso", "Front", "Back", "Left", "Right", "Top",
+    "Persp", "Ortho", "Lit", "Flat", "Grid",
+    "Left drag: orbit · Right/Shift drag: pan · Wheel: zoom · Double-click: fit",
+    "Voxels", "Source Plane",
+    "Note: unchecked layers are hidden live in the 3D/2.5D view.",
+    "2D", "2.5D", "3D",
+    "2D View (F1)", "2.5D View (F2)", "3D View (F3)",
+    "Left drag: pan · Wheel: zoom · Double-click: fit",
 };
 
 static_assert(sizeof(kZh) / sizeof(kZh[0]) == (size_t)Str::Count_,

@@ -1,60 +1,33 @@
-// ui.cpp
-//
-// Compact previewer UI (three columns + optional bottom strip):
-//   +----------+----------------------+-----------+
-//   | pxb文件  | pxb预览               | pxb信息   |
-//   | (scroll) |  (wheel = zoom,      | (narrow)  |
-//   |  w/o bar |   drag = pan,        +-----------+
-//   |          |   no scrollbar)      | 图层      |
-//   |          |   ▣ minimap ↘        |  ☑ 图层1  |
-//   +----------+----------------------+-----------+
-//   | 帧  (only when multi-frame)                |
-//   |  [transport] [帧率] + filmstrip            |
-//   +--------------------------------------------+
-//
-// Layout is user-configurable: the View (视图) menu toggles the left file
-// list, the right info+layers column and the preview's bird's-eye minimap;
-// the two side panels are resized by dragging the splitter strips between
-// them and the preview (widths persist in App for the session).
-//
-// No container ever shows a scrollbar: the pxb list and filmstrip scroll via
-// the mouse wheel; the preview zooms with the wheel and pans with left-drag
-// (pan is clamped so the image never reveals empty space past its edges).
-//
-// Keyboard: ←/→ open the previous/next sibling .pxb (follows the search
-// filter); Esc closes the current window (About first, else the app).
-//
-// Texture filter is GL_NEAREST (set in Renderer::texture_for), so the image
-// stays crisp at any zoom — no bilinear blur.
-//
+// ui.cpp - Studio Dear ImGui UI: flush edge-to-edge layout, vector icons,
+// checkerboard canvas, floating pills, refined sidebars, custom filmstrip.
+// All layout constants are authored at 100% DPI and multiplied by ui_scale().
 #include "ui.h"
 #include "app.h"
-#include "renderer.h"
 #include "fileutil.h"
-#include "regutil.h"
 #include "i18n.h"
 #include "image.h"
+#include "regutil.h"
+#include "renderer.h"
 #include "settings.h"
 #include "theme.h"
 
 #include "imgui.h"
+#include <SDL3/SDL.h>
 
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <ctime>
 #include <string>
-
-#include <SDL3/SDL.h>
+#include <vector>
 
 #ifdef _WIN32
 #include <windows.h>
 #include <commdlg.h>
 #include <shellapi.h>
-#include <memory>
 
-// Resource IDs — must match assets/icon.rc (single source: the .rc file).
 #ifndef IDD_ABOUT
 #define IDI_APP           1
 #define IDD_ABOUT         100
@@ -67,65 +40,141 @@
 
 namespace pxb {
 
-// ---- Shared UI layout constants ----------------------------------------------
-// Hoisted out of the per-frame draw code so the three-column + bottom-strip
-// geometry can be tuned in one place (see CODE_REVIEW P4: layout magic
-// numbers). Internal linkage (static) keeps them file-local.
-static constexpr float kListWidth    = 200.0f;  // left pxb-file list width
-static constexpr float kInfoWidth    = 190.0f;  // right pxb信息 width (narrowed)
-static constexpr float kFramesHeight = 130.0f;  // 帧 panel height (title + transport + filmstrip)
-static constexpr float kPanelGap     = 4.0f;    // gap between panels
-static constexpr float kStatusHeight = 18.0f;   // always-visible status bar height
+static constexpr float kListWidth    = 228.0f;
+static constexpr float kInfoWidth    = 216.0f;
+static constexpr float kFramesHeight = 148.0f;
+static constexpr float kStatusHeight = 26.0f;
 
-// UI-side DPI scale factor. Fonts are rasterised at (base_size * dpi_scale),
-// so current font height / base recovers the scale inside UI code — including
-// helpers that don't receive the Renderer. ImGui's ScaleAllSizes only covers
-// style metrics; every hand-set layout constant above (and the scattered
-// pixel offsets below) is authored at 100% DPI and must be multiplied by
-// this at the use site, or panels stay 100%-sized on a 175% display.
 static float ui_scale() { return ImGui::GetFontSize() / 16.0f; }
 
-// ---- About: native OS dialog (Windows) --------------------------------------
-// A real, independent top-level window (dialog resource IDD_ABOUT in
-// assets/icon.rc), NOT an ImGui floating window. On non-Windows platforms the
-// UI falls back to an ImGui window (app.show_about).
-#ifdef _WIN32
-// Thin const-char* wrapper over the shared pxb::utf8_to_wide (single source in
-// fileutil.cpp). Kept so the many call sites below don't have to be rewritten.
-static std::wstring u8w(const char* s) {
-    return pxb::utf8_to_wide(s ? std::string(s) : std::string());
+// ---- studio color tokens ----------------------------------------------------
+struct UiColors {
+    ImU32 canvas_bg;
+    ImU32 panel_bg;
+    ImU32 bar_bg;
+    ImU32 divider;
+    ImU32 card_bg;
+    ImU32 card_hover;
+    ImU32 accent;
+    ImU32 accent_hover;
+    ImU32 accent_tint;
+    ImU32 pill_bg;
+    ImU32 pill_hover;
+    ImU32 pill_border;
+    ImU32 pill_text;
+    ImU32 text_primary;
+    ImU32 text_muted;
+    ImU32 badge_bg;
+    ImU32 badge_text;
+    ImU32 img_frame;
+    ImVec4 accent_vec;
+    ImVec4 accent_hover_vec;
+    ImVec4 text_muted_vec;
+    ImVec4 text_primary_vec;
+};
+
+static UiColors ui_colors(bool dark) {
+    UiColors c;
+    if (dark) {
+        c.canvas_bg    = IM_COL32(21, 22, 26, 255);     // #15161A
+        c.panel_bg     = IM_COL32(28, 30, 34, 255);     // #1C1E22
+        c.bar_bg       = IM_COL32(24, 25, 29, 255);     // #18191D
+        c.divider      = IM_COL32(46, 48, 56, 255);     // #2E3038
+        c.card_bg      = IM_COL32(36, 39, 46, 255);     // #24272E
+        c.card_hover   = IM_COL32(44, 48, 57, 255);     // #2C3039
+        c.accent       = IM_COL32(82, 130, 245, 255);   // #5282F5
+        c.accent_hover = IM_COL32(107, 150, 250, 255);  // #6B96FA
+        c.accent_tint  = IM_COL32(82, 130, 245, 44);
+        c.pill_bg      = IM_COL32(20, 22, 27, 222);
+        c.pill_hover   = IM_COL32(52, 58, 72, 236);
+        c.pill_border  = IM_COL32(255, 255, 255, 36);
+        c.pill_text    = IM_COL32(242, 244, 248, 255);
+        c.text_primary = IM_COL32(236, 238, 244, 255);  // #ECEEF4
+        c.text_muted   = IM_COL32(138, 144, 160, 255);  // #8A90A0
+        c.img_frame    = IM_COL32(255, 255, 255, 36);
+        c.accent_vec       = ImVec4(0.322f, 0.510f, 0.961f, 1.0f);
+        c.accent_hover_vec = ImVec4(0.420f, 0.588f, 0.980f, 1.0f);
+        c.text_muted_vec   = ImVec4(0.541f, 0.565f, 0.627f, 1.0f);
+        c.text_primary_vec = ImVec4(0.925f, 0.933f, 0.957f, 1.0f);
+    } else {
+        c.canvas_bg    = IM_COL32(234, 236, 239, 255);  // #EAECEF
+        c.panel_bg     = IM_COL32(247, 248, 250, 255);  // #F7F8FA
+        c.bar_bg       = IM_COL32(241, 242, 245, 255);  // #F1F2F5
+        c.divider      = IM_COL32(214, 217, 224, 255);  // #D6D9E0
+        c.card_bg      = IM_COL32(236, 238, 242, 255);  // #ECEEF2
+        c.card_hover   = IM_COL32(228, 231, 238, 255);  // #E4E7EE
+        c.accent       = IM_COL32(50, 105, 231, 255);   // #3269E7
+        c.accent_hover = IM_COL32(37, 88, 205, 255);    // #2558CD
+        c.accent_tint  = IM_COL32(50, 105, 231, 28);
+        c.pill_bg      = IM_COL32(255, 255, 255, 238);
+        c.pill_hover   = IM_COL32(228, 233, 244, 248);
+        c.pill_border  = IM_COL32(28, 31, 38, 36);
+        c.pill_text    = IM_COL32(28, 31, 38, 255);
+        c.text_primary = IM_COL32(28, 31, 38, 255);     // #1C1F26
+        c.text_muted   = IM_COL32(104, 112, 128, 255);  // #687080
+        c.img_frame    = IM_COL32(28, 31, 38, 42);
+        c.accent_vec       = ImVec4(0.196f, 0.412f, 0.906f, 1.0f);
+        c.accent_hover_vec = ImVec4(0.145f, 0.345f, 0.804f, 1.0f);
+        c.text_muted_vec   = ImVec4(0.408f, 0.439f, 0.502f, 1.0f);
+        c.text_primary_vec = ImVec4(0.110f, 0.122f, 0.149f, 1.0f);
+    }
+    c.badge_bg   = IM_COL32(18, 20, 25, 196);
+    c.badge_text = IM_COL32(244, 246, 250, 255);
+    return c;
 }
 
-static INT_PTR CALLBACK about_dlg_proc(HWND hDlg, UINT msg, WPARAM wParam,
-                                       LPARAM lParam) {
+static void draw_checker(ImDrawList* dl, Renderer& renderer, bool dark,
+                         const ImVec2& p0, const ImVec2& p1, float tile_px) {
+    if (p1.x <= p0.x || p1.y <= p0.y || tile_px <= 0.0f) return;
+    const float period = tile_px * 2.0f;
+    dl->AddImage(renderer.checker_texture(dark), p0, p1,
+                 ImVec2(0.0f, 0.0f),
+                 ImVec2((p1.x - p0.x) / period, (p1.y - p0.y) / period));
+}
+
+static std::string to_lower_ascii(std::string s) {
+    for (char& c : s) c = (char)std::tolower((unsigned char)c);
+    return s;
+}
+
+static void clamp_pan(float& pan, float disp, float avail) {
+    pan = (disp > avail) ? std::clamp(pan, avail - disp, 0.0f) : 0.0f;
+}
+
+static float image_origin(float disp, float avail, float pan) {
+    return (disp <= avail) ? (avail - disp) * 0.5f : pan;
+}
+
+static std::string format_iso_short(const std::string& iso) {
+    // "2026-07-13T17:19:24.464Z" -> "2026-07-13 17:19"
+    if (iso.size() >= 16 && iso[4] == '-' && iso[7] == '-' &&
+        (iso[10] == 'T' || iso[10] == 't') && iso[13] == ':') {
+        return iso.substr(0, 10) + " " + iso.substr(11, 5);
+    }
+    return iso;
+}
+
+// ---- About: native Win32 dialog (avoid ImGui popups on menu close) ---------
+#ifdef _WIN32
+static std::wstring u8w(const char* s) {
+    return s ? utf8_to_wide(s) : std::wstring();
+}
+
+static INT_PTR CALLBACK about_dlg_proc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM) {
     switch (msg) {
     case WM_INITDIALOG: {
-        // Reuse the exe's embedded Pixel World icon (resource ID 1) for the
-        // dialog's title bar and taskbar entry.
-        HICON icon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP));
-        if (icon) {
+        if (HICON icon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP))) {
             SendMessageW(hDlg, WM_SETICON, ICON_SMALL, (LPARAM)icon);
             SendMessageW(hDlg, WM_SETICON, ICON_BIG, (LPARAM)icon);
         }
-        // Localize at runtime (the resource template ships in English).
         char line[256];
         snprintf(line, sizeof(line), tr(Str::AboutVersionFmt), kAppVersion);
         std::wstring ver = u8w(line);
         snprintf(line, sizeof(line), tr(Str::AboutBuildFmt), __DATE__);
         std::wstring build = u8w(line);
-        // Compact rows (no labels — keeps the dialog small):
-        //   SDL3 + Dear ImGui + OpenGL 2.1
-        //   Built Aug 21 2026
-        //
-        //   https://px.mzb.one
-        //   Copyright (c) 2026 https://px.mzb.one
-        //   MZB · 暂未确定（计划开源）
-        std::wstring body;
-        body += u8w(tr(Str::AboutPowered));
-        body += L"\n" + build;
-        body += L"\n\n" + u8w(kHomepage);
-        body += L"\n" + u8w(kAppCopyright);
-        body += L"\n" + u8w(kAppAuthor) + L" · " + u8w(tr(Str::LicenseValue));
+        std::wstring body = u8w(tr(Str::AboutPowered)) + L"\n" + build +
+                            L"\n\n" + u8w(kHomepage) + L"\n" + u8w(kAppCopyright) +
+                            L"\n" + u8w(kAppAuthor) + L" · " + u8w(tr(Str::LicenseValue));
 
         SetWindowTextW(hDlg, u8w(tr(Str::AboutTitle)).c_str());
         SetDlgItemTextW(hDlg, IDC_STATIC_TITLE, u8w(kAppName).c_str());
@@ -150,7 +199,6 @@ static INT_PTR CALLBACK about_dlg_proc(HWND hDlg, UINT msg, WPARAM wParam,
     return FALSE;
 }
 
-// Show the About dialog as a modal, OS-owned window above the SDL window.
 static void show_about_dialog(void* sdl_window) {
     HWND parent = nullptr;
     if (sdl_window) {
@@ -161,190 +209,211 @@ static void show_about_dialog(void* sdl_window) {
     DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_ABOUT),
                     parent, about_dlg_proc, 0);
 }
-#endif // _WIN32
 
-// Locate the directory that contains this exe (UTF-8). Returns "" on failure
-// or on non-Windows platforms (callers should fall back to cwd-relative).
-static std::string this_exe_dir() {
-#ifdef _WIN32
-    wchar_t buf[MAX_PATH];
-    DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
-    if (n == 0 || n >= MAX_PATH) return {};
-    std::wstring w(buf, n);
-    size_t slash = w.find_last_of(L"\\/");
-    if (slash == std::string::npos) return {};
-    int len = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)slash, nullptr, 0, nullptr, nullptr);
-    if (len <= 0) return {};
-    std::string s(len, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)slash, s.data(), len, nullptr, nullptr);
-    return s;
-#else
-    return {};
-#endif
-}
-
-// Load icon.png (next to the exe, falling back to cwd) and downscale to
-// 128x128 for the About window. The .ico embedded into the exe already
-// covers the title bar / taskbar; this is the in-app preview glyph. The
-// file is loaded once and cached statically.
-static const RgbaImage& about_icon_image() {
-    static RgbaImage img;
-    static bool loaded = false;
-    if (loaded) return img;
-    loaded = true;
-    // Try exe-dir first (handles double-click / file-association launches
-    // where cwd is not the install folder), then fall back to cwd.
-    std::string d = this_exe_dir();
-    if (!d.empty()) img = load_png_file(path_join(d, "icon.png"));
-    if (img.empty()) img = load_png_file("icon.png");
-    if (img.empty()) return img;
-    // Downscale to 128x128 via the shared nearest-neighbour helper in
-    // core/image.cpp (the thumbnail integrations reuse the same routine).
-    // At this size NN is visually fine and keeps image math out of the UI.
-    const int N = 128;
-    img = resize_nearest(img, N);
-    return img;
-}
-
-// ---- .pxb file-association flow (Windows) ----------------------------------
-// The double-click "open" verb lives under HKCU and never needs elevation, so
-// we first try the operation in-process (works for the current user without
-// UAC). Only if the user explicitly wants machine-wide thumbnail registration
-// is elevation relevant — but that is best-effort and non-fatal. We therefore
-// no longer force a UAC prompt on every register/unregister; the in-process
-// call handles the common case, and any thumbnail note is surfaced as a
-// non-blocking message instead of an error.
 static void run_association(bool do_register) {
-#ifdef _WIN32
     std::string err;
     const bool ok = do_register ? register_pxb_association(err)
                                 : unregister_pxb_association(err);
     const char* title = do_register ? tr(Str::AssocRegisterTitle)
                                     : tr(Str::AssocUnregisterTitle);
     if (ok) {
-        // err may carry a non-fatal note (e.g. thumbnails skipped).
-        if (err.empty()) {
-            const char* msg = do_register ? tr(Str::AssocRegisterOk)
-                                          : tr(Str::AssocUnregisterOk);
-            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, title, msg, nullptr);
-        } else {
-            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, title,
-                                     err.c_str(), nullptr);
-        }
+        const char* msg = !err.empty() ? err.c_str()
+                                       : tr(do_register ? Str::AssocRegisterOk
+                                                        : Str::AssocUnregisterOk);
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, title, msg, nullptr);
     } else {
-        std::string msg = tr(Str::AssocFailPrefix);
-        msg += err;
+        std::string msg = std::string(tr(Str::AssocFailPrefix)) + err;
         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, title, msg.c_str(), nullptr);
     }
-#endif
 }
+#else
+static const RgbaImage& about_icon_image() {
+    static RgbaImage img;
+    static bool loaded = false;
+    if (loaded) return img;
+    loaded = true;
+    std::string d = exe_dir();
+    if (!d.empty()) img = load_png_file(path_join(d, "icon.png"));
+    if (img.empty()) img = load_png_file("icon.png");
+    if (!img.empty()) img = fit_square_nearest(img, 128);
+    return img;
+}
+#endif // _WIN32
 
-// ---- native open-file dialog (Windows) --------------------------------------
 static std::string open_file_dialog() {
 #ifdef _WIN32
     wchar_t file[MAX_PATH] = {0};
     OPENFILENAMEW ofn = {};
     ofn.lStructSize = sizeof(ofn);
-    // Win32 filter is a double-NUL-terminated sequence of "Name\0Pattern\0"
-    // pairs. Build it with explicit push_back of L'\0' — appending string
-    // literals like L"\0*.pxb\0" via operator+= truncates at the first NUL
-    // (the literal is only L""), which silently broke the filter and made the
-    // dialog show no .pxb files.
+    // Win32 filter is double-NUL-terminated; append L'\0' explicitly (embedded
+    // NULs in string literals truncate at compile time).
     std::wstring filter;
     filter += trw(Str::DlgPxbFiles); filter += L'\0';
     filter += L"*.pxb";              filter += L'\0';
     filter += trw(Str::DlgAllFiles); filter += L'\0';
     filter += L"*.*";                filter += L'\0';
-    filter += L'\0';                       // terminate the whole list
+    filter += L'\0';
     ofn.lpstrFilter = filter.c_str();
     ofn.lpstrFile = file;
     ofn.nMaxFile = MAX_PATH;
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_HIDEREADONLY;
-    if (!GetOpenFileNameW(&ofn)) return {};
-    int len = WideCharToMultiByte(CP_UTF8, 0, file, -1, nullptr, 0, nullptr, nullptr);
-    if (len <= 1) return {};
-    std::string utf8(len - 1, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, file, -1, &utf8[0], len, nullptr, nullptr);
-    return utf8;
+    return GetOpenFileNameW(&ofn) ? wide_to_utf8(file) : std::string();
 #else
     return {};
 #endif
 }
 
-// ---- sibling list filter (shared by the list UI and ←/→ navigation) ---------
-// Indices into app.sibling_pxb() matching the search box (case-insensitive,
-// by filename). Empty filter = all siblings. Returned by reference: the
-// vector is rebuilt once per frame and reused across call sites.
-static const std::vector<size_t>& filtered_siblings(const App& app) {
-    static std::vector<size_t> filtered;
-    filtered.clear();
-    const auto& sibs = app.sibling_pxb();
-    std::string filter;
-    for (const char* f = app.sibling_filter; *f; ++f)
-        filter += (char)std::tolower((unsigned char)*f);
-    for (size_t i = 0; i < sibs.size(); ++i) {
-        if (!filter.empty()) {
-            std::string name = path_filename(sibs[i]);
-            for (char& c : name) c = (char)std::tolower((unsigned char)c);
-            if (name.find(filter) == std::string::npos) continue;
-        }
-        filtered.push_back(i);
+// ---- vector icon helpers (crisp at every DPI) -------------------------------
+static bool icon_toggle_button(const char* id, bool active, const UiColors& c,
+                               float w, float h, int kind, const char* tooltip) {
+    const float s = ui_scale();
+    const bool clicked = ImGui::InvisibleButton(id, ImVec2(w, h));
+    const bool hov = ImGui::IsItemHovered();
+    if (hov) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        if (tooltip) ImGui::SetTooltip("%s", tooltip);
     }
-    return filtered;
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 mn = ImGui::GetItemRectMin();
+    const ImVec2 mx = ImGui::GetItemRectMax();
+    if (active || hov) {
+        dl->AddRectFilled(mn, mx, active ? c.accent_tint : c.card_hover, 5.0f * s);
+    }
+    const ImU32 stroke = active ? c.accent : (hov ? c.text_primary : c.text_muted);
+    const float cx = (mn.x + mx.x) * 0.5f;
+    const float cy = (mn.y + mx.y) * 0.5f;
+    const float bw = 14.0f * s, bh = 11.0f * s;
+    const ImVec2 r0(cx - bw * 0.5f, cy - bh * 0.5f);
+    const ImVec2 r1(cx + bw * 0.5f, cy + bh * 0.5f);
+    const float t = std::max(1.0f, 1.3f * s);
+    dl->AddRect(r0, r1, stroke, 2.0f * s, 0, t);
+    if (kind == 0) {        // left sidebar
+        const float x = r0.x + bw * 0.34f;
+        if (active) dl->AddRectFilled(ImVec2(r0.x + 1.0f, r0.y + 1.0f),
+                                      ImVec2(x, r1.y - 1.0f), c.accent_tint);
+        dl->AddLine(ImVec2(x, r0.y), ImVec2(x, r1.y), stroke, t);
+    } else if (kind == 1) { // right sidebar
+        const float x = r1.x - bw * 0.34f;
+        if (active) dl->AddRectFilled(ImVec2(x, r0.y + 1.0f),
+                                      ImVec2(r1.x - 1.0f, r1.y - 1.0f), c.accent_tint);
+        dl->AddLine(ImVec2(x, r0.y), ImVec2(x, r1.y), stroke, t);
+    } else {                // minimap corner pip
+        const ImVec2 p0(r1.x - 5.5f * s, r1.y - 4.5f * s);
+        const ImVec2 p1(r1.x - 2.0f * s, r1.y - 2.0f * s);
+        dl->AddRectFilled(p0, p1, stroke, 1.0f * s);
+    }
+    return clicked;
 }
 
-// ---- file-list row helpers -------------------------------------------------
-// Number of wrapped lines `t` occupies at `wrap_w` with the current font
-// (floor of the measured height; empty text counts as one line).
+static bool transport_icon_btn(const char* id, float w, float h, int kind,
+                               bool disabled, const UiColors& c) {
+    const float s = ui_scale();
+    const bool clicked = ImGui::InvisibleButton(id, ImVec2(w, h));
+    const bool hov = !disabled && ImGui::IsItemHovered();
+    const bool act = !disabled && ImGui::IsItemActive();
+    if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 mn = ImGui::GetItemRectMin(), mx = ImGui::GetItemRectMax();
+    const ImU32 bg = act ? c.divider : (hov ? c.card_hover : c.card_bg);
+    dl->AddRectFilled(mn, mx, bg, 5.0f * s);
+    const ImU32 fg = disabled ? c.divider : (hov ? c.text_primary : c.text_muted);
+
+    const float cx = (mn.x + mx.x) * 0.5f;
+    const float cy = (mn.y + mx.y) * 0.5f;
+    const float r = 4.2f * s;
+    const float bw = std::max(1.5f, 1.7f * s);
+    switch (kind) {
+    case 0: // stop
+        dl->AddRectFilled(ImVec2(cx - r * 0.85f, cy - r * 0.85f),
+                          ImVec2(cx + r * 0.85f, cy + r * 0.85f), fg, 1.0f * s);
+        break;
+    case 1: // first |<
+        dl->AddRectFilled(ImVec2(cx - r - 1.0f * s, cy - r),
+                          ImVec2(cx - r + bw - 1.0f * s, cy + r), fg);
+        dl->AddTriangleFilled(ImVec2(cx - r + bw + 0.5f * s, cy),
+                              ImVec2(cx + r, cy - r),
+                              ImVec2(cx + r, cy + r), fg);
+        break;
+    case 2: // prev <
+        dl->AddTriangleFilled(ImVec2(cx - r * 0.85f, cy),
+                              ImVec2(cx + r * 0.75f, cy - r),
+                              ImVec2(cx + r * 0.75f, cy + r), fg);
+        break;
+    case 3: // next >
+        dl->AddTriangleFilled(ImVec2(cx + r * 0.85f, cy),
+                              ImVec2(cx - r * 0.75f, cy - r),
+                              ImVec2(cx - r * 0.75f, cy + r), fg);
+        break;
+    case 4: // last >|
+        dl->AddRectFilled(ImVec2(cx + r - bw + 1.0f * s, cy - r),
+                          ImVec2(cx + r + 1.0f * s, cy + r), fg);
+        dl->AddTriangleFilled(ImVec2(cx + r - bw - 0.5f * s, cy),
+                              ImVec2(cx - r, cy - r),
+                              ImVec2(cx - r, cy + r), fg);
+        break;
+    }
+    return clicked && !disabled;
+}
+
+// ---- sibling list helpers ---------------------------------------------------
+static const std::vector<size_t>& filtered_siblings(const App& app) {
+    static uint64_t s_ver = UINT64_MAX;
+    static std::string s_filter;
+    static std::vector<size_t> s_filtered;
+    const uint64_t ver = app.siblings_version();
+    if (ver == s_ver && s_filter == app.sibling_filter) return s_filtered;
+    s_ver = ver;
+    s_filter = app.sibling_filter;
+    s_filtered.clear();
+    const auto& sibs = app.sibling_pxb();
+    const std::string filter = to_lower_ascii(s_filter);
+    for (size_t i = 0; i < sibs.size(); ++i) {
+        if (!filter.empty() &&
+            to_lower_ascii(path_filename(sibs[i])).find(filter) == std::string::npos)
+            continue;
+        s_filtered.push_back(i);
+    }
+    return s_filtered;
+}
+
+struct RowCache {
+    std::string disp_name;
+    float name_w = -1.0f;
+    float name_lh = -1.0f;
+    std::string meta_str;
+    uint64_t size = 0;
+    int64_t mtime_ns = 0;
+    bool has_meta = false;
+};
+
 static int wrapped_lines(const std::string& t, float wrap_w, float line_h) {
     if (t.empty()) return 1;
     ImVec2 sz = ImGui::CalcTextSize(t.c_str(), nullptr, false, wrap_w);
     return std::max(1, (int)ceilf(sz.y / line_h - 0.01f));
 }
 
-// UTF-8 helpers: filenames are clamped on code-point boundaries so a CJK
-// name never gets split mid-character (plain byte trimming would corrupt it).
-static size_t utf8_seq_len(unsigned char c) {
-    if (c < 0x80) return 1;
-    if ((c & 0xE0) == 0xC0) return 2;
-    if ((c & 0xF0) == 0xE0) return 3;
-    return 4;   // 4-byte sequences (0xF0 lead)
-}
-static size_t utf8_cp_count(const std::string& s) {
-    size_t n = 0;
-    for (size_t i = 0; i < s.size();) {
-        i += utf8_seq_len((unsigned char)s[i]);
-        ++n;
-    }
-    return n;
-}
-static size_t utf8_byte_after(const std::string& s, size_t cps) {
-    size_t i = 0;
-    for (size_t k = 0; k < cps && i < s.size(); ++k)
-        i += utf8_seq_len((unsigned char)s[i]);
-    return i;
-}
-
-// Clamp `name` to at most `max_lines` wrapped lines within `wrap_w`; the last
-// visible line ends with "…" when it was truncated. Binary search over code
-// points keeps the whole operation a handful of cheap text measurements.
 static std::string clamp_wrapped(const std::string& name, float wrap_w,
                                  float line_h, int max_lines) {
     if (wrapped_lines(name, wrap_w, line_h) <= max_lines) return name;
-    const std::string ell = "\xE2\x80\xA6";   // U+2026 HORIZONTAL ELLIPSIS (in the atlas)
-    const size_t n = utf8_cp_count(name);
-    size_t lo = 0, hi = n;
+    std::vector<size_t> cuts = {0};
+    for (size_t i = 0; i < name.size();) {
+        unsigned char c = (unsigned char)name[i];
+        i += (c < 0x80) ? 1 : ((c & 0xE0) == 0xC0) ? 2 : ((c & 0xF0) == 0xE0) ? 3 : 4;
+        cuts.push_back(std::min(i, name.size()));
+    }
+    static const std::string kEll = "\xE2\x80\xA6";
+    size_t lo = 0, hi = cuts.size() - 1;
     while (lo < hi) {
         size_t mid = (lo + hi + 1) / 2;
-        std::string p = name.substr(0, utf8_byte_after(name, mid)) + ell;
-        if (wrapped_lines(p, wrap_w, line_h) <= max_lines) lo = mid;
-        else hi = mid - 1;
+        if (wrapped_lines(name.substr(0, cuts[mid]) + kEll, wrap_w, line_h) <= max_lines)
+            lo = mid;
+        else
+            hi = mid - 1;
     }
-    return name.substr(0, utf8_byte_after(name, lo)) + ell;
+    return name.substr(0, cuts[lo]) + kEll;
 }
 
-// Human-readable byte counts ("1.2 MB"); the list meta line never needs more
-// precision than one decimal.
 static std::string format_bytes(uint64_t b) {
     char buf[32];
     if (b < 1024)
@@ -358,36 +427,30 @@ static std::string format_bytes(uint64_t b) {
     return buf;
 }
 
-// Local "YYYY-MM-DD HH:mm" for a unix timestamp; empty on conversion failure.
 static std::string format_mtime(int64_t unix_sec) {
     time_t t = (time_t)unix_sec;
-    struct tm tm;
+    struct tm tm_buf;
 #ifdef _WIN32
-    if (localtime_s(&tm, &t) != 0) return {};
+    if (localtime_s(&tm_buf, &t) != 0) return {};
 #else
-    if (!localtime_r(&t, &tm)) return {};
+    if (!localtime_r(&t, &tm_buf)) return {};
 #endif
     char buf[32];
-    strftime(buf, sizeof buf, "%Y-%m-%d %H:%M", &tm);
+    strftime(buf, sizeof buf, "%Y-%m-%d %H:%M", &tm_buf);
     return buf;
 }
 
-// Left/Right arrow keys: open the previous/next sibling .pxb (wraps around).
-// Follows the filtered list, so ←/→ steps through what the search box shows.
-// The current file is matched by FILENAME: the OS launch path may use
-// different separators than the sibling list entries (backslash vs /), and a
-// byte-for-byte path compare would silently miss it.
 static void navigate_siblings(App& app, int dir) {
-    const std::vector<size_t>& fl = filtered_siblings(app);
+    const auto& fl = filtered_siblings(app);
     if (fl.empty()) return;
-    // When the current file isn't in the (filtered) list, treat it as sitting
-    // just before/after it, so the first ←/→ enters the list from that side.
     size_t idx = (dir > 0) ? fl.size() - 1 : 0;
     bool found = false;
     const std::string cur_name = path_filename(app.current_path);
     for (size_t i = 0; i < fl.size(); ++i) {
         if (path_filename(app.sibling_pxb()[fl[i]]) == cur_name) {
-            idx = i; found = true; break;
+            idx = i;
+            found = true;
+            break;
         }
     }
     if (found) idx = (idx + dir + fl.size()) % fl.size();
@@ -395,16 +458,14 @@ static void navigate_siblings(App& app, int dir) {
     if (path_filename(p) != cur_name) app.load_file(p);
 }
 
-// ---- center: mouse-wheel-zoomable image view (no scrollbar) ------------------
-// Pick the image the preview (and minimap) shows. While a layer WITH an
-// isolated preview is hidden, the blend of the visible layers is displayed
-// instead of the composited frame / thumbnail (the per-layer renders are
-// 128x128 downscales, so the composite is lower-res — used only while
-// filtering). Returns nullptr when there is nothing to show; fills the
-// texture-cache key and the composite zoom scale (1.0 for full-res images).
-static const RgbaImage* pick_display_image(App& app, int* key, float* comp_scale) {
-    *key = App::kDocThumbTexKey;   // dedicated key for the thumbnail fallback
+// ---- preview & minimap ------------------------------------------------------
+static const RgbaImage* pick_display_image(App& app, Renderer& renderer,
+                                             int* key, float* comp_scale) {
+    *key = App::kDocThumbTexKey;
     *comp_scale = 1.0f;
+    if (app.doc.v14) {
+        return app.v14_active_frame(renderer, key);
+    }
     if (const RgbaImage* comp = app.layer_composite_if_filtering()) {
         *key = App::kLayerCompositeTexKey;
         *comp_scale = app.layer_composite_scale();
@@ -414,34 +475,20 @@ static const RgbaImage* pick_display_image(App& app, int* key, float* comp_scale
         *key = app.current_frame;
         return &app.doc.frame_images[app.current_frame].image;
     }
-    if (!app.doc.thumbnail.empty())
-        return &app.doc.thumbnail;   // files with only a thumbnail (no frames)
-    return nullptr;
+    return !app.doc.thumbnail.empty() ? &app.doc.thumbnail : nullptr;
 }
 
-// ---- minimap (bird's-eye overview) --------------------------------------------
-// Small overlay in the preview's bottom-right corner: the whole image plus a
-// rectangle marking the region currently visible in the preview.
-//   - drag the header strip to move the overlay inside the preview area
-//   - click / drag inside the map to move the preview's visible region
-// Position is stored in App as an offset from the preview's bottom-right
-// corner (survives window resizes); pan writes use the same preview-pixel
-// convention as draw_image_view, so both stay consistent.
-static void draw_minimap(App& app, Renderer& renderer, const RgbaImage& img,
-                         int tex_key, const ImVec2& avail, const ImVec2& pos,
-                         const ImVec2& disp, float zeff) {
+static void draw_minimap(App& app, Renderer& renderer, bool dark, const UiColors& c,
+                         const RgbaImage& img, int tex_key, const ImVec2& avail,
+                         const ImVec2& pos, const ImVec2& disp, float zeff) {
     const float sc = ui_scale();
-    const float map_w  = 150.0f * sc;
-    const float map_h  = 110.0f * sc;
-    const float pad    = 5.0f * sc;
-    const float head_h = ImGui::GetTextLineHeight() + 3.0f * sc;
+    const float map_w = 128.0f * sc, map_h = 90.0f * sc, pad = 6.0f * sc;
+    const float head_h = ImGui::GetTextLineHeight() * 0.85f + 4.0f * sc;
     const float total_w = map_w + pad * 2.0f;
-    const float total_h = 2.0f * sc + head_h + 2.0f * sc + map_h + 3.0f * sc;
-    // Skip when the preview is too small to contain the overlay.
-    if (avail.x < total_w + 8.0f * sc || avail.y < total_h + 8.0f * sc) return;
+    const float total_h = pad + head_h + 4.0f * sc + map_h + pad;
+    if (avail.x < total_w + 16.0f * sc || avail.y < total_h + 16.0f * sc) return;
 
-    // Offset from the bottom-right corner; <=0 → first use → default margin.
-    const float m = 8.0f * sc;
+    const float m = 12.0f * sc;
     auto clamp_off = [m](float v, float total, float space) {
         return std::clamp(v, m, std::max(m, space - total - m));
     };
@@ -450,1084 +497,1727 @@ static void draw_minimap(App& app, Renderer& renderer, const RgbaImage& img,
     app.minimap_off_x = clamp_off(app.minimap_off_x, total_w, avail.x);
     app.minimap_off_y = clamp_off(app.minimap_off_y, total_h, avail.y);
 
-    // Translucent overlay chrome must contrast with the canvas in BOTH themes
-    // (dark-mode value is the original look; light-mode is its inverse).
-    const bool dark = is_dark_theme(app.theme_mode);
     ImGui::SetCursorPos(ImVec2(avail.x - total_w - app.minimap_off_x,
                                avail.y - total_h - app.minimap_off_y));
-    ImGui::PushStyleColor(ImGuiCol_ChildBg,
-        dark ? ImVec4(0.07f, 0.07f, 0.09f, 0.85f)
-             : ImVec4(0.99f, 0.99f, 1.00f, 0.92f));
-    ImGui::PushStyleColor(ImGuiCol_Border,
-        dark ? ImVec4(0.38f, 0.38f, 0.45f, 0.70f)
-             : ImVec4(0.52f, 0.52f, 0.60f, 0.80f));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(pad, 2.0f * sc));
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::ColorConvertU32ToFloat4(c.pill_bg));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImGui::ColorConvertU32ToFloat4(c.pill_border));
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 8.0f * sc);
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 1.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
     ImGui::BeginChild("##minimap", ImVec2(total_w, total_h), true,
                       ImGuiWindowFlags_NoScrollbar |
                       ImGuiWindowFlags_NoScrollWithMouse |
                       ImGuiWindowFlags_NoSavedSettings);
 
-    // Header: full-width drag strip with the label drawn on top of it.
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImGui::SetCursorPos(ImVec2(pad, pad * 0.6f));
     ImGui::InvisibleButton("##mm_drag", ImVec2(map_w, head_h));
     if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
     if (ImGui::IsItemActive()) {
-        app.minimap_off_x -= ImGui::GetIO().MouseDelta.x;
-        app.minimap_off_y -= ImGui::GetIO().MouseDelta.y;
-        app.minimap_off_x = clamp_off(app.minimap_off_x, total_w, avail.x);
-        app.minimap_off_y = clamp_off(app.minimap_off_y, total_h, avail.y);
+        app.minimap_off_x = clamp_off(app.minimap_off_x - ImGui::GetIO().MouseDelta.x, total_w, avail.x);
+        app.minimap_off_y = clamp_off(app.minimap_off_y - ImGui::GetIO().MouseDelta.y, total_h, avail.y);
     }
-    {
-        const ImVec2 dm = ImGui::GetItemRectMin();
-        ImGui::GetWindowDrawList()->AddText(
-            ImVec2(dm.x, dm.y + (head_h - ImGui::GetTextLineHeight()) * 0.5f),
-            ImGui::GetColorU32(ImGuiCol_Text, 0.80f), tr(Str::PanelMinimap));
+    const ImVec2 dm = ImGui::GetItemRectMin();
+    const float meta_fs = ImGui::GetFontSize() * 0.80f;
+    // 2x3 drag grip dots on the left of the header.
+    const float dot_r = std::max(1.0f, 1.1f * sc);
+    for (int r = 0; r < 2; ++r) {
+        for (int col = 0; col < 3; ++col) {
+            dl->AddCircleFilled(ImVec2(dm.x + 2.0f * sc + col * 3.5f * sc,
+                                       dm.y + head_h * 0.5f + (r - 0.5f) * 3.5f * sc),
+                                dot_r, c.text_muted);
+        }
     }
+    dl->AddText(ImGui::GetFont(), meta_fs,
+                ImVec2(dm.x + 15.0f * sc, dm.y + (head_h - meta_fs) * 0.5f),
+                c.text_muted, tr(Str::PanelMinimap));
 
-    // The map: whole image contained in map_w x map_h (opaque black backdrop
-    // so transparent pxb pixels read against the translucent overlay).
     const float k = std::min(map_w / (float)img.width, map_h / (float)img.height);
     const ImVec2 msz((float)img.width * k, (float)img.height * k);
     const ImVec2 map_pos(pad + (map_w - msz.x) * 0.5f,
-                         2.0f * sc + head_h + (map_h - msz.y) * 0.5f);
-    void* tex = renderer.texture_for(img, tex_key);
-    ImGui::SetCursorPos(map_pos);
-    ImGui::Image(tex, msz, ImVec2(0, 0), ImVec2(1, 1),
-                 ImVec4(1, 1, 1, 1), ImVec4(0, 0, 0, 1));
-    // A plain Image is display-only: it never becomes "active", so click/drag
-    // must be captured by an InvisibleButton laid over the same rect.
+                         pad + head_h + 2.0f * sc + (map_h - msz.y) * 0.5f);
     ImGui::SetCursorPos(map_pos);
     ImGui::InvisibleButton("##mm_area", msz);
     if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+
     const ImVec2 imn = ImGui::GetItemRectMin();
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-
-    // Visible (focused) region: preview pixels → image space (divide by the
-    // effective zoom, origin at -pos) → map space (multiply by k), clamped to
-    // the map.
-    const float vx0 = -pos.x / zeff,             vy0 = -pos.y / zeff;
-    const float vx1 = (avail.x - pos.x) / zeff,  vy1 = (avail.y - pos.y) / zeff;
     const ImVec2 map_end(imn.x + msz.x, imn.y + msz.y);
-    ImVec2 r0(std::clamp(imn.x + vx0 * k, imn.x, map_end.x),
-              std::clamp(imn.y + vy0 * k, imn.y, map_end.y));
-    ImVec2 r1(std::clamp(imn.x + vx1 * k, imn.x, map_end.x),
-              std::clamp(imn.y + vy1 * k, imn.y, map_end.y));
+    draw_checker(dl, renderer, dark, imn, map_end, 5.0f * sc);
+    dl->AddImage(renderer.texture_for(img, tex_key), imn, map_end);
+    dl->AddRect(imn, map_end, c.img_frame, 0.0f, 0, 1.0f);
 
-    // Focus box: dim everything OUTSIDE the visible region so the box pops,
-    // then stroke it with a high-contrast dark outline + a bright warm line.
+    const ImVec2 r0(std::clamp(imn.x + (-pos.x / zeff) * k, imn.x, map_end.x),
+                    std::clamp(imn.y + (-pos.y / zeff) * k, imn.y, map_end.y));
+    const ImVec2 r1(std::clamp(imn.x + ((avail.x - pos.x) / zeff) * k, imn.x, map_end.x),
+                    std::clamp(imn.y + ((avail.y - pos.y) / zeff) * k, imn.y, map_end.y));
     if (r1.x > r0.x && r1.y > r0.y) {
-        const ImU32 dim = IM_COL32(0, 0, 0, 135);
-        if (r0.x > imn.x) dl->AddRectFilled(ImVec2(imn.x, imn.y),
-                                            ImVec2(r0.x, map_end.y), dim);
-        if (r1.x < map_end.x) dl->AddRectFilled(ImVec2(r1.x, imn.y),
-                                                ImVec2(map_end.x, map_end.y), dim);
-        if (r0.y > imn.y) dl->AddRectFilled(ImVec2(r0.x, imn.y),
-                                            ImVec2(r1.x, r0.y), dim);
-        if (r1.y < map_end.y) dl->AddRectFilled(ImVec2(r0.x, r1.y),
-                                                ImVec2(r1.x, map_end.y), dim);
-        dl->AddRect(r0, r1, IM_COL32(0, 0, 0, 220), 2.0f * sc, 0, 3.0f * sc);
-        dl->AddRect(r0, r1, IM_COL32(255, 214, 100, 255), 2.0f * sc, 0, 1.5f * sc);
+        const ImU32 dim = IM_COL32(0, 0, 0, 128);
+        if (r0.x > imn.x)     dl->AddRectFilled(imn, ImVec2(r0.x, map_end.y), dim);
+        if (r1.x < map_end.x) dl->AddRectFilled(ImVec2(r1.x, imn.y), map_end, dim);
+        if (r0.y > imn.y)     dl->AddRectFilled(ImVec2(r0.x, imn.y), ImVec2(r1.x, r0.y), dim);
+        if (r1.y < map_end.y) dl->AddRectFilled(ImVec2(r0.x, r1.y), ImVec2(r1.x, map_end.y), dim);
+        dl->AddRect(ImVec2(r0.x - 1.0f, r0.y - 1.0f), ImVec2(r1.x + 1.0f, r1.y + 1.0f),
+                    IM_COL32(0, 0, 0, 140), 2.0f * sc, 0, 1.5f * sc);
+        dl->AddRect(r0, r1, c.accent, 2.0f * sc, 0, 2.0f * sc);
     }
 
-    // Drag the box itself: grab it anywhere and it follows the cursor with a
-    // fixed anchor offset (so it never jumps away from the press point), then
-    // the preview view is set to keep the dragged region on screen. Pressing
-    // on empty map area instead recenters the view on that spot.
-    auto clamp_pan = [](float& p, float d, float a) {
-        p = (d > a) ? std::clamp(p, a - d, 0.0f) : 0.0f;
-    };
     static ImVec2 s_grab_off;
     if (ImGui::IsItemActivated()) {
         const ImVec2 mid((r0.x + r1.x) * 0.5f, (r0.y + r1.y) * 0.5f);
         const ImVec2 mp = ImGui::GetIO().MousePos;
-        const bool over_box = mp.x >= r0.x && mp.x <= r1.x &&
-                              mp.y >= r0.y && mp.y <= r1.y;
-        // Over the box: keep the grab point fixed under the cursor; elsewhere:
-        // recenter the box on the press point.
-        s_grab_off = over_box ? ImVec2(mp.x - mid.x, mp.y - mid.y)
-                              : ImVec2(0.0f, 0.0f);
+        const bool over_box = mp.x >= r0.x && mp.x <= r1.x && mp.y >= r0.y && mp.y <= r1.y;
+        s_grab_off = over_box ? ImVec2(mp.x - mid.x, mp.y - mid.y) : ImVec2(0.0f, 0.0f);
     }
     if (ImGui::IsItemActive()) {
         const ImVec2 mid(ImGui::GetIO().MousePos.x - s_grab_off.x,
                          ImGui::GetIO().MousePos.y - s_grab_off.y);
-        const ImVec2 ic((mid.x - imn.x) / k, (mid.y - imn.y) / k);
-        app.pan_x = avail.x * 0.5f - ic.x * zeff;
-        app.pan_y = avail.y * 0.5f - ic.y * zeff;
+        app.pan_x = avail.x * 0.5f - ((mid.x - imn.x) / k) * zeff;
+        app.pan_y = avail.y * 0.5f - ((mid.y - imn.y) / k) * zeff;
         clamp_pan(app.pan_x, disp.x, avail.x);
         clamp_pan(app.pan_y, disp.y, avail.y);
     }
 
     ImGui::EndChild();
-    ImGui::PopStyleVar();
+    ImGui::PopStyleVar(3);
     ImGui::PopStyleColor(2);
 }
 
-// ---- draggable splitters ------------------------------------------------------
-// Thin full-height strip between two side panels: drag to resize the panel
-// before it. Renders a subtle grab line; cursor becomes ResizeEW when
-// hovered. Returns the mouse dx while dragged (0 otherwise).
-static float panel_splitter(const char* id, float height) {
+static float panel_splitter(const char* id, float height, const UiColors& c) {
     const float sc = ui_scale();
-    const float w = 6.0f * sc;
+    const float w = 5.0f * sc;
     ImGui::SameLine(0.0f, 0.0f);
-    const ImVec2 line_pos = ImGui::GetCursorPos();   // top of the current row
+    const ImVec2 line_pos = ImGui::GetCursorPos();
     ImGui::InvisibleButton(id, ImVec2(w, height));
     const bool hov = ImGui::IsItemHovered();
     const bool act = ImGui::IsItemActive();
     if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
-    const ImVec2 mn = ImGui::GetItemRectMin();
-    const ImVec2 mx = ImGui::GetItemRectMax();
-    const float cx = (mn.x + mx.x) * 0.5f;
-    const ImU32 col = act ? ImGui::GetColorU32(ImGuiCol_SliderGrabActive)
-                          : hov ? ImGui::GetColorU32(ImGuiCol_SliderGrab)
-                                : ImGui::GetColorU32(ImGuiCol_Separator);
-    ImGui::GetWindowDrawList()->AddRectFilled(
-        ImVec2(cx - 1.0f, mn.y + 2.0f * sc),
-        ImVec2(cx + 1.0f, mx.y - 2.0f * sc), col);
-    // A full-height item makes ImGui's auto cursor wrap to the next line,
-    // which pushed the following child below the clip rect (invisible row).
-    // Pin the cursor back to the top of this row, just after the strip.
+    const ImVec2 mn = ImGui::GetItemRectMin(), mx = ImGui::GetItemRectMax();
+    const float cx = floorf((mn.x + mx.x) * 0.5f);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(mn, mx, c.panel_bg);
+    if (act || hov) {
+        dl->AddRectFilled(ImVec2(cx - 1.0f, mn.y), ImVec2(cx + 1.0f, mx.y), c.accent);
+    } else {
+        dl->AddLine(ImVec2(cx, mn.y), ImVec2(cx, mx.y), c.divider, 1.0f);
+    }
+    // Reset cursor to row top so the following child isn't pushed below clip rect.
     ImGui::SetCursorPos(ImVec2(line_pos.x + w, line_pos.y));
     return act ? ImGui::GetIO().MouseDelta.x : 0.0f;
 }
 
-// ---- center: mouse-wheel-zoomable image view (no scrollbar) ------------------
-static void draw_image_view(App& app, Renderer& renderer) {
-    // Draw directly into the parent "preview" child (which supplies the border
-    // and title). No scrollbar ever appears: the wheel zooms (below), and the
-    // image is centered / clipped, so there is nothing to scroll.
-    ImVec2 avail = ImGui::GetContentRegionAvail();
-    // Screen-space top-left of the image region (the area below the panel
-    // title). All zoom anchoring is computed against this origin.
-    const ImVec2 origin = ImGui::GetCursorScreenPos();
+// ---- spatial 2.5D/3D viewport -----------------------------------------------
+struct VoxelDrawState {
+    Renderer* renderer = nullptr;
+    VoxelCamera cam;
+    ImVec2 origin;
+    ImVec2 size;
+    bool dark = true;
+};
 
-    // One-shot auto-fit when a new document is loaded: fill the preview area
-    // without clipping, so small pixel art doesn't sit as a tiny island.
-    if (app.fit_next_frame && app.has_document()) {
-        const RgbaImage* img = nullptr;
-        if (!app.doc.frame_images.empty() && app.current_frame < app.frame_count())
-            img = &app.doc.frame_images[app.current_frame].image;
-        else if (!app.doc.thumbnail.empty())
-            img = &app.doc.thumbnail;
-        if (img && !img->empty() && img->width > 0 && img->height > 0) {
-            float sx = avail.x / (float)img->width;
-            float sy = avail.y / (float)img->height;
-            float z = std::min(sx, sy);
-            if (z < App::kZoomMin) z = App::kZoomMin;
-            if (z > App::kZoomMax) z = App::kZoomMax;
-            app.zoom = z;
+static VoxelDrawState g_voxel_draw_state;
+
+static void voxel_draw_callback(const ImDrawList*, const ImDrawCmd* cmd) {
+    const auto* st = static_cast<const VoxelDrawState*>(cmd->UserCallbackData);
+    if (!st || !st->renderer || !st->renderer->has_voxel_gl()) return;
+    ImDrawData* dd = ImGui::GetDrawData();
+    if (!dd) return;
+    const float fb_w = dd->DisplaySize.x * dd->FramebufferScale.x;
+    const float fb_h = dd->DisplaySize.y * dd->FramebufferScale.y;
+    if (fb_w <= 0.0f || fb_h <= 0.0f) return;
+
+    const float ox = (st->origin.x - dd->DisplayPos.x) * dd->FramebufferScale.x;
+    const float oy = (st->origin.y - dd->DisplayPos.y) * dd->FramebufferScale.y;
+    const float ow = st->size.x * dd->FramebufferScale.x;
+    const float oh = st->size.y * dd->FramebufferScale.y;
+    const int vp_x = (int)lroundf(ox);
+    const int vp_y = (int)lroundf(fb_h - (oy + oh));
+    const int vp_w = std::max(0, (int)lroundf(ow));
+    const int vp_h = std::max(0, (int)lroundf(oh));
+
+    const float cmin_x = std::max(ox, (cmd->ClipRect.x - dd->DisplayPos.x) * dd->FramebufferScale.x);
+    const float cmin_y = std::max(oy, (cmd->ClipRect.y - dd->DisplayPos.y) * dd->FramebufferScale.y);
+    const float cmax_x = std::min(ox + ow, (cmd->ClipRect.z - dd->DisplayPos.x) * dd->FramebufferScale.x);
+    const float cmax_y = std::min(oy + oh, (cmd->ClipRect.w - dd->DisplayPos.y) * dd->FramebufferScale.y);
+    if (cmax_x <= cmin_x || cmax_y <= cmin_y) return;
+
+    const int sc_x = (int)floorf(cmin_x);
+    const int sc_y = (int)floorf(fb_h - cmax_y);
+    const int sc_w = std::max(0, (int)ceilf(cmax_x - cmin_x));
+    const int sc_h = std::max(0, (int)ceilf(cmax_y - cmin_y));
+    st->renderer->voxel_gl().draw(st->cam, vp_x, vp_y, vp_w, vp_h,
+                                  sc_x, sc_y, sc_w, sc_h, st->dark);
+}
+
+static std::string format_voxel_count(size_t n) {
+    char buf[32];
+    if (n >= 1000000u)
+        snprintf(buf, sizeof(buf), "%.2fM", (double)n / 1000000.0);
+    else if (n >= 1000u)
+        snprintf(buf, sizeof(buf), "%.1fK", (double)n / 1000.0);
+    else
+        snprintf(buf, sizeof(buf), "%zu", n);
+    return buf;
+}
+
+struct PillSeg {
+    const char* id;
+    const char* label;
+    bool active;
+};
+
+static int draw_segmented_pill(ImDrawList* dl, const ImVec2& anchor_right_y,
+                               const PillSeg* segs, int count,
+                               const UiColors& c, float sc, bool bottom_align) {
+    const float fs = ImGui::GetFontSize() * 0.84f;
+    const float seg_h = 26.0f * sc;
+    const float pad_x = 9.0f * sc;
+    float widths[8] = {};
+    float total_w = 0.0f;
+    for (int i = 0; i < count && i < 8; ++i) {
+        const ImVec2 tsz = ImGui::GetFont()->CalcTextSizeA(fs, FLT_MAX, 0.0f, segs[i].label);
+        widths[i] = tsz.x + pad_x * 2.0f;
+        total_w += widths[i];
+    }
+    const ImVec2 b0(anchor_right_y.x - total_w,
+                    bottom_align ? (anchor_right_y.y - seg_h) : anchor_right_y.y);
+    const ImVec2 b1(anchor_right_y.x, b0.y + seg_h);
+    dl->AddRectFilled(b0, b1, c.pill_bg, 7.0f * sc);
+
+    int clicked_idx = -1;
+    float cur_x = b0.x;
+    for (int i = 0; i < count && i < 8; ++i) {
+        const ImVec2 s0(cur_x, b0.y);
+        const ImVec2 s1(cur_x + widths[i], b1.y);
+        ImGui::SetCursorScreenPos(s0);
+        const bool clicked = ImGui::InvisibleButton(segs[i].id, ImVec2(widths[i], seg_h));
+        const bool hov = ImGui::IsItemHovered();
+        const ImDrawFlags rflags = (count == 1) ? ImDrawFlags_RoundCornersAll
+                                 : (i == 0) ? ImDrawFlags_RoundCornersLeft
+                                 : (i == count - 1) ? ImDrawFlags_RoundCornersRight
+                                                    : ImDrawFlags_RoundCornersNone;
+        if (segs[i].active)
+            dl->AddRectFilled(s0, s1, c.accent_tint, 7.0f * sc, rflags);
+        if (hov) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            dl->AddRectFilled(s0, s1, c.pill_hover, 7.0f * sc, rflags);
         }
+        if (i > 0) {
+            dl->AddLine(ImVec2(s0.x, b0.y + 5.0f * sc), ImVec2(s0.x, b1.y - 5.0f * sc),
+                        c.pill_border, 1.0f);
+        }
+        const ImVec2 tsz = ImGui::GetFont()->CalcTextSizeA(fs, FLT_MAX, 0.0f, segs[i].label);
+        dl->AddText(ImGui::GetFont(), fs,
+                    ImVec2((s0.x + s1.x - tsz.x) * 0.5f, (s0.y + s1.y - tsz.y) * 0.5f),
+                    segs[i].active ? c.accent : c.pill_text, segs[i].label);
+        if (clicked) clicked_idx = i;
+        cur_x += widths[i];
+    }
+    dl->AddRect(b0, b1, c.pill_border, 7.0f * sc, 0, 1.0f);
+    return clicked_idx;
+}
+
+static void draw_view_mode_pill(App& app, ImDrawList* dl,
+                                const ImVec2& origin, const ImVec2& avail,
+                                float left_end_x, float right_start_x,
+                                const UiColors& c, float sc) {
+    const float fs = ImGui::GetFontSize() * 0.84f;
+    const float pad_x = 9.0f * sc;
+    const PillSeg segs[3] = {
+        { "##vm_2d",  tr(Str::Mode2D),  app.view_mode == ViewMode::Mode2D },
+        { "##vm_25d", tr(Str::Mode25D), app.view_mode == ViewMode::Mode25D },
+        { "##vm_3d",  tr(Str::Mode3D),  app.view_mode == ViewMode::Mode3D },
+    };
+    float total_w = 0.0f;
+    for (int i = 0; i < 3; ++i)
+        total_w += ImGui::GetFont()->CalcTextSizeA(fs, FLT_MAX, 0.0f, segs[i].label).x + pad_x * 2.0f;
+
+    const float gap = 8.0f * sc;
+    const float center_left = origin.x + (avail.x - total_w) * 0.5f;
+    const bool fits_top = (center_left >= left_end_x + gap) &&
+                          (center_left + total_w <= right_start_x - gap);
+    const ImVec2 anchor = fits_top
+        ? ImVec2(center_left + total_w, origin.y + 12.0f * sc)
+        : ImVec2(origin.x + 12.0f * sc + total_w, origin.y + 44.0f * sc);
+
+    const int hit = draw_segmented_pill(dl, anchor, segs, 3, c, sc, false);
+    if (hit == 0)      app.set_view_mode(ViewMode::Mode2D);
+    else if (hit == 1) app.set_view_mode(ViewMode::Mode25D);
+    else if (hit == 2) app.set_view_mode(ViewMode::Mode3D);
+}
+
+static void draw_voxel_view(App& app, Renderer& renderer, bool dark, const UiColors& c,
+                            const ImVec2& origin, const ImVec2& avail) {
+    const float sc = ui_scale();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    app.ensure_voxel_mesh(renderer);
+    const VoxelScene* vs = app.active_voxel_scene();
+    if (!vs) return;
+
+    const bool use_gl = renderer.has_voxel_gl();
+    dl->ChannelsSplit(2);
+    dl->ChannelsSetCurrent(1);
+
+    // Top-left info pill: [2D/2.5D/3D | 306.1K | 1 / 2]
+    float left_end_x = origin.x + 12.0f * sc;
+    {
+        const char* dim_txt = (app.view_mode == ViewMode::Mode2D)  ? "2D"
+                            : (app.view_mode == ViewMode::Mode25D) ? "2.5D" : "3D";
+        const std::string vox_txt = format_voxel_count(app.voxel_visible_count());
+        char frame_txt[32] = "";
+        const bool multi = app.frame_count() > 1;
+        if (multi)
+            snprintf(frame_txt, sizeof(frame_txt), "%d / %d",
+                     app.current_frame + 1, app.frame_count());
+        const float fs = ImGui::GetFontSize() * 0.86f;
+        const ImVec2 dsz = ImGui::GetFont()->CalcTextSizeA(fs, FLT_MAX, 0.0f, dim_txt);
+        const ImVec2 vsz = ImGui::GetFont()->CalcTextSizeA(fs, FLT_MAX, 0.0f, vox_txt.c_str());
+        const ImVec2 fsz = multi ? ImGui::GetFont()->CalcTextSizeA(fs, FLT_MAX, 0.0f, frame_txt)
+                                 : ImVec2(0, 0);
+        const float px = 10.0f * sc, ph = 26.0f * sc, sep = 15.0f * sc;
+        const float pw = px * 2.0f + dsz.x + sep + vsz.x + (multi ? sep + fsz.x : 0.0f);
+        const ImVec2 p0(origin.x + 12.0f * sc, origin.y + 12.0f * sc);
+        const ImVec2 p1(p0.x + pw, p0.y + ph);
+        dl->AddRectFilled(p0, p1, c.pill_bg, 7.0f * sc);
+        dl->AddRect(p0, p1, c.pill_border, 7.0f * sc, 0, 1.0f);
+        float tx = p0.x + px;
+        dl->AddText(ImGui::GetFont(), fs, ImVec2(tx, p0.y + (ph - dsz.y) * 0.5f), c.accent, dim_txt);
+        tx += dsz.x;
+        dl->AddLine(ImVec2(tx + sep * 0.5f, p0.y + 6.0f * sc),
+                    ImVec2(tx + sep * 0.5f, p1.y - 6.0f * sc), c.pill_border, 1.0f);
+        tx += sep;
+        dl->AddText(ImGui::GetFont(), fs, ImVec2(tx, p0.y + (ph - vsz.y) * 0.5f),
+                    c.pill_text, vox_txt.c_str());
+        if (multi) {
+            tx += vsz.x;
+            dl->AddLine(ImVec2(tx + sep * 0.5f, p0.y + 6.0f * sc),
+                        ImVec2(tx + sep * 0.5f, p1.y - 6.0f * sc), c.pill_border, 1.0f);
+            tx += sep;
+            dl->AddText(ImGui::GetFont(), fs, ImVec2(tx, p0.y + (ph - fsz.y) * 0.5f),
+                        c.pill_text, frame_txt);
+        }
+        left_end_x = p1.x;
+    }
+
+    // Top-right view preset pill (5 face presets in 2D, 6 incl. Iso in 2.5D/3D).
+    float right_start_x = origin.x + avail.x - 12.0f * sc;
+    {
+        const float fs = ImGui::GetFontSize() * 0.84f;
+        const float pad_x = 9.0f * sc;
+        if (app.view_mode == ViewMode::Mode2D) {
+            const PillSeg presets[5] = {
+                { "##vp_front", tr(Str::ViewFront), false },
+                { "##vp_back",  tr(Str::ViewBack),  false },
+                { "##vp_left",  tr(Str::ViewLeft),  false },
+                { "##vp_right", tr(Str::ViewRight), false },
+                { "##vp_top",   tr(Str::ViewTop),   false },
+            };
+            float tw = 0.0f;
+            for (int i = 0; i < 5; ++i)
+                tw += ImGui::GetFont()->CalcTextSizeA(fs, FLT_MAX, 0.0f, presets[i].label).x + pad_x * 2.0f;
+            right_start_x = origin.x + avail.x - 12.0f * sc - tw;
+            const int hit = draw_segmented_pill(
+                dl, ImVec2(origin.x + avail.x - 12.0f * sc, origin.y + 12.0f * sc),
+                presets, 5, c, sc, false);
+            if (hit >= 0) {
+                static constexpr VoxelViewPreset kOrder[5] = {
+                    VoxelViewPreset::Front, VoxelViewPreset::Back,
+                    VoxelViewPreset::Left, VoxelViewPreset::Right, VoxelViewPreset::Top
+                };
+                voxel_camera_set_preset(*vs, app.voxel_cam, kOrder[hit]);
+            }
+        } else {
+            const PillSeg presets[6] = {
+                { "##vp_iso",   tr(Str::ViewIso),   false },
+                { "##vp_front", tr(Str::ViewFront), false },
+                { "##vp_back",  tr(Str::ViewBack),  false },
+                { "##vp_left",  tr(Str::ViewLeft),  false },
+                { "##vp_right", tr(Str::ViewRight), false },
+                { "##vp_top",   tr(Str::ViewTop),   false },
+            };
+            float tw = 0.0f;
+            for (int i = 0; i < 6; ++i)
+                tw += ImGui::GetFont()->CalcTextSizeA(fs, FLT_MAX, 0.0f, presets[i].label).x + pad_x * 2.0f;
+            right_start_x = origin.x + avail.x - 12.0f * sc - tw;
+            const int hit = draw_segmented_pill(
+                dl, ImVec2(origin.x + avail.x - 12.0f * sc, origin.y + 12.0f * sc),
+                presets, 6, c, sc, false);
+            if (hit >= 0) {
+                static constexpr VoxelViewPreset kOrder[6] = {
+                    VoxelViewPreset::Iso, VoxelViewPreset::Front, VoxelViewPreset::Back,
+                    VoxelViewPreset::Left, VoxelViewPreset::Right, VoxelViewPreset::Top
+                };
+                voxel_camera_set_preset(*vs, app.voxel_cam, kOrder[hit]);
+            }
+        }
+    }
+
+    // Center [2D | 2.5D | 3D] switcher pill (auto-wraps to row 2 on narrow viewports).
+    draw_view_mode_pill(app, dl, origin, avail, left_end_x, right_start_x, c, sc);
+
+    // Bottom-right render option pill.
+    if (app.view_mode == ViewMode::Mode3D) {
+        const bool is_ortho = app.voxel_cam.is_ortho();
+        const PillSeg opts[4] = {
+            { "##vo_proj",  tr(is_ortho ? Str::ProjOrtho : Str::ProjPersp), is_ortho },
+            { "##vo_shade", tr(app.voxel_cam.unlit ? Str::ShadeFlat : Str::ShadeLit),
+              app.voxel_cam.unlit },
+            { "##vo_grid",  tr(Str::GridToggle), app.voxel_cam.show_grid },
+            { "##vo_fit",   tr(Str::ZoomFit),    false },
+        };
+        const int hit = draw_segmented_pill(
+            dl, ImVec2(origin.x + avail.x - 12.0f * sc, origin.y + avail.y - 12.0f * sc),
+            opts, 4, c, sc, true);
+        if (hit == 0)      app.voxel_cam.perspective_weight = is_ortho ? 1.0f : 0.0f;
+        else if (hit == 1) app.voxel_cam.unlit = !app.voxel_cam.unlit;
+        else if (hit == 2) app.voxel_cam.show_grid = !app.voxel_cam.show_grid;
+        else if (hit == 3) app.reset_voxel_camera(false);
+    } else {
+        const PillSeg opts[3] = {
+            { "##vo_shade", tr(app.voxel_cam.unlit ? Str::ShadeFlat : Str::ShadeLit),
+              app.voxel_cam.unlit },
+            { "##vo_grid",  tr(Str::GridToggle), app.voxel_cam.show_grid },
+            { "##vo_fit",   tr(Str::ZoomFit),    false },
+        };
+        const int hit = draw_segmented_pill(
+            dl, ImVec2(origin.x + avail.x - 12.0f * sc, origin.y + avail.y - 12.0f * sc),
+            opts, 3, c, sc, true);
+        if (hit == 0)      app.voxel_cam.unlit = !app.voxel_cam.unlit;
+        else if (hit == 1) app.voxel_cam.show_grid = !app.voxel_cam.show_grid;
+        else if (hit == 2) app.reset_voxel_camera(false);
+    }
+
+    // Bottom-left subtle control hint.
+    if (avail.x > 360.0f * sc) {
+        const float hfs = ImGui::GetFontSize() * 0.78f;
+        const char* hint = tr(app.view_mode == ViewMode::Mode2D ? Str::VoxelHint2D : Str::VoxelHint);
+        const ImVec2 hsz = ImGui::GetFont()->CalcTextSizeA(hfs, FLT_MAX, 0.0f, hint);
+        const ImVec2 h0(origin.x + 12.0f * sc, origin.y + avail.y - 12.0f * sc - hsz.y);
+        dl->AddText(ImGui::GetFont(), hfs, h0, c.text_muted, hint);
+    }
+
+    // Orbit / pan / zoom interaction (after pills so pill clicks never start a drag).
+    static bool s_orbit_drag = false;
+    static bool s_pan_drag = false;
+    const ImGuiIO& io = ImGui::GetIO();
+    const bool vp_hov = ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows);
+    const bool over_ui = ImGui::IsAnyItemHovered() || ImGui::IsAnyItemActive();
+
+    if (vp_hov && !over_ui) {
+        if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+            if (app.view_mode == ViewMode::Mode2D || io.KeyShift) s_pan_drag = true;
+            else s_orbit_drag = true;
+        }
+        if (ImGui::IsMouseClicked(ImGuiMouseButton_Right) ||
+            ImGui::IsMouseClicked(ImGuiMouseButton_Middle)) {
+            s_pan_drag = true;
+        }
+        if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+            app.reset_voxel_camera(false);
+        }
+        if (io.MouseWheel != 0.0f) {
+            const float factor = (io.MouseWheel > 0.0f) ? (1.0f / 1.12f) : 1.12f;
+            const float ext = std::max({
+                (float)vs->width,
+                (float)vs->height,
+                (float)vs->depth,
+                16.0f
+            });
+            app.voxel_cam.distance = std::clamp(app.voxel_cam.distance * factor,
+                                                2.0f, ext * 20.0f);
+        }
+    }
+
+    if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) s_orbit_drag = false;
+    if (!ImGui::IsMouseDown(ImGuiMouseButton_Right) &&
+        !ImGui::IsMouseDown(ImGuiMouseButton_Middle) &&
+        !(app.view_mode == ViewMode::Mode2D && ImGui::IsMouseDown(ImGuiMouseButton_Left)) &&
+        !(io.KeyShift && ImGui::IsMouseDown(ImGuiMouseButton_Left))) {
+        s_pan_drag = false;
+    }
+
+    static constexpr float kHalfPi = 1.57079632679f;
+    static constexpr float kMax25DPitch = 85.0f * 0.0174532925f;
+    if (app.view_mode == ViewMode::Mode2D && s_orbit_drag) {
+        s_orbit_drag = false;
+        s_pan_drag = true;
+    }
+    if (s_orbit_drag) {
+        app.voxel_cam.yaw -= io.MouseDelta.x * 0.007f;
+        const float min_pitch = (app.view_mode == ViewMode::Mode25D) ? 0.0f : -kHalfPi;
+        const float max_pitch = (app.view_mode == ViewMode::Mode25D) ? kMax25DPitch : kHalfPi;
+        app.voxel_cam.pitch = std::clamp(app.voxel_cam.pitch + io.MouseDelta.y * 0.007f,
+                                         min_pitch, max_pitch);
+        ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
+    } else if (s_pan_drag) {
+        float right[3], up[3], dir[3];
+        voxel_camera_basis(app.voxel_cam.yaw, app.voxel_cam.pitch, right, up, dir);
+        const float half_fov = std::max(10.0f, app.voxel_cam.fov_deg) * 0.5f * 0.0174532925f;
+        const float world_per_px = (app.voxel_cam.distance * tanf(half_fov) * 2.0f) /
+                                   std::max(1.0f, avail.y);
+        const float dx = -io.MouseDelta.x * world_per_px;
+        const float dy =  io.MouseDelta.y * world_per_px;
+        app.voxel_cam.target[0] += right[0] * dx + up[0] * dy;
+        app.voxel_cam.target[1] += right[1] * dx + up[1] * dy;
+        app.voxel_cam.target[2] += right[2] * dx + up[2] * dy;
+        ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
+    }
+
+    // Render the 3D scene on channel 0 AFTER input handling so camera updates
+    // take effect on the exact same frame with zero lag; FBO cache skips GL
+    // draw calls entirely when camera/frame/size/theme are unchanged.
+    dl->ChannelsSetCurrent(0);
+    if (use_gl && avail.x >= 4.0f && avail.y >= 4.0f) {
+        void* fbo_tex = nullptr;
+        if (renderer.voxel_gl().has_fbo()) {
+            const ImVec2 fbs = ImGui::GetIO().DisplayFramebufferScale;
+            const int fb_w = std::max(1, (int)lroundf(avail.x * fbs.x));
+            const int fb_h = std::max(1, (int)lroundf(avail.y * fbs.y));
+            const ImVec4 bg_v = ImGui::ColorConvertU32ToFloat4(c.canvas_bg);
+            const float bg_rgba[4] = { bg_v.x, bg_v.y, bg_v.z, 1.0f };
+            fbo_tex = renderer.voxel_gl().render_to_texture(
+                app.voxel_cam, fb_w, fb_h, dark, bg_rgba, renderer.clear_rgb());
+        }
+        if (fbo_tex) {
+            // OpenGL FBO color texture origin is bottom-left -> flip V.
+            dl->AddImage(fbo_tex, origin, ImVec2(origin.x + avail.x, origin.y + avail.y),
+                         ImVec2(0.0f, 1.0f), ImVec2(1.0f, 0.0f));
+        } else {
+            g_voxel_draw_state.renderer = &renderer;
+            g_voxel_draw_state.cam = app.voxel_cam;
+            g_voxel_draw_state.origin = origin;
+            g_voxel_draw_state.size = avail;
+            g_voxel_draw_state.dark = dark;
+            dl->AddCallback(voxel_draw_callback, &g_voxel_draw_state);
+            dl->AddCallback(ImDrawCallback_ResetRenderState, nullptr);
+        }
+    } else if (!use_gl && avail.x >= 4.0f && avail.y >= 4.0f) {
+        const float max_edge = 640.0f;
+        const float k = std::min(1.0f, max_edge / std::max(avail.x, avail.y));
+        const int cw = std::clamp((int)lroundf(avail.x * k), 64, 640);
+        const int ch = std::clamp((int)lroundf(avail.y * k), 64, 640);
+        if (const RgbaImage* cpu = app.voxel_cpu_frame(renderer, cw, ch)) {
+            dl->AddImage(renderer.texture_for(*cpu, App::kVoxelCpuTexKey),
+                         origin, ImVec2(origin.x + avail.x, origin.y + avail.y));
+        }
+    }
+    dl->ChannelsMerge();
+}
+
+static void draw_image_view(App& app, Renderer& renderer, bool dark, const UiColors& c) {
+    const float sc = ui_scale();
+    const ImVec2 avail = ImGui::GetContentRegionAvail();
+    const ImVec2 origin = ImGui::GetCursorScreenPos();
+    const float wheel = ImGui::IsWindowHovered() ? ImGui::GetIO().MouseWheel : 0.0f;
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(origin, ImVec2(origin.x + avail.x, origin.y + avail.y), c.canvas_bg);
+
+    if (!app.has_document()) {
+        // Centered studio empty-state drop card with geometric pixel emblem.
+        const float cw = std::min(340.0f * sc, avail.x - 32.0f * sc);
+        const float ch = 220.0f * sc;
+        const ImVec2 c0(origin.x + (avail.x - cw) * 0.5f, origin.y + (avail.y - ch) * 0.5f);
+        const ImVec2 c1(c0.x + cw, c0.y + ch);
+        dl->AddRectFilled(c0, c1, c.panel_bg, 10.0f * sc);
+        dl->AddRect(c0, c1, c.divider, 10.0f * sc, 0, 1.0f);
+
+        // 3x3 pixel-art geometric emblem
+        const float px = 10.0f * sc, gap = 3.0f * sc;
+        const float emb = 3.0f * px + 2.0f * gap;
+        const ImVec2 e0(c0.x + (cw - emb) * 0.5f, c0.y + 28.0f * sc);
+        const int pattern[9] = { 2, 1, 0,  1, 2, 1,  0, 1, 2 };
+        for (int r = 0; r < 3; ++r) {
+            for (int col = 0; col < 3; ++col) {
+                const int v = pattern[r * 3 + col];
+                const ImU32 fill = (v == 2) ? c.accent : (v == 1) ? c.accent_tint : c.card_hover;
+                const ImVec2 p0(e0.x + col * (px + gap), e0.y + r * (px + gap));
+                dl->AddRectFilled(p0, ImVec2(p0.x + px, p0.y + px), fill, 2.0f * sc);
+            }
+        }
+
+        const char* title = tr(Str::EmptyNoFile1);
+        const char* hint1 = tr(Str::EmptyNoFile2);
+        const char* hint2 = tr(Str::EmptyNoFile3);
+        const float lh = ImGui::GetTextLineHeight();
+        float y = (e0.y - origin.y) + emb + 18.0f * sc;
+        ImGui::SetCursorPos(ImVec2((avail.x - ImGui::CalcTextSize(title).x) * 0.5f, y));
+        ImGui::TextColored(c.text_primary_vec, "%s", title);
+        y += lh + 6.0f * sc;
+        ImGui::SetCursorPos(ImVec2((avail.x - ImGui::CalcTextSize(hint1).x) * 0.5f, y));
+        ImGui::TextColored(c.text_muted_vec, "%s", hint1);
+        y += lh + 2.0f * sc;
+        ImGui::SetCursorPos(ImVec2((avail.x - ImGui::CalcTextSize(hint2).x) * 0.5f, y));
+        ImGui::TextColored(c.text_muted_vec, "%s", hint2);
+        y += lh + 18.0f * sc;
+
+        const char* btn = tr(Str::EmptyOpenBtn);
+        const float bw = ImGui::CalcTextSize(btn).x + 28.0f * sc;
+        const float bh = 30.0f * sc;
+        ImGui::SetCursorPos(ImVec2((avail.x - bw) * 0.5f, y));
+        ImGui::PushStyleColor(ImGuiCol_Button, c.accent_vec);
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, c.accent_hover_vec);
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, c.accent_hover_vec);
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 1, 1, 1));
+        if (ImGui::Button(btn, ImVec2(bw, bh))) {
+            std::string p = open_file_dialog();
+            if (!p.empty()) app.load_file(p);
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        ImGui::PopStyleColor(4);
+        return;
+    }
+
+    if (app.uses_spatial_viewport()) {
+        draw_voxel_view(app, renderer, dark, c, origin, avail);
+        return;
+    }
+
+    int key = App::kDocThumbTexKey;
+    float comp_scale = 1.0f;
+    const RgbaImage* img = pick_display_image(app, renderer, &key, &comp_scale);
+    if (!img || img->empty()) {
+        const char* msg = tr(Str::EmptyNoPreview);
+        ImGui::SetCursorPos(ImVec2((avail.x - ImGui::CalcTextSize(msg).x) * 0.5f,
+                                   (avail.y - ImGui::GetTextLineHeight()) * 0.5f));
+        ImGui::TextColored(c.text_muted_vec, "%s", msg);
+        return;
+    }
+
+    if (app.fit_next_frame) {
+        const float pad = 24.0f * sc;
+        const float aw = std::max(16.0f, avail.x - pad * 2.0f);
+        const float ah = std::max(16.0f, avail.y - pad * 2.0f);
+        app.zoom = std::clamp(std::min(aw / (float)img->width, ah / (float)img->height),
+                              App::kZoomMin, App::kZoomMax);
         app.fit_next_frame = false;
     }
 
-    // Capture the wheel here; the zoom itself is applied further down, once
-    // the image geometry is known, so it can anchor at the mouse position.
-    float wheel = 0.0f;
-    if (ImGui::IsWindowHovered()) wheel = ImGui::GetIO().MouseWheel;
-
-    if (!app.has_document()) {
-        // Centered empty-state block: each line is measured and centered, and
-        // the block as a whole is vertically centered. The old version used
-        // three hard-coded offsets that matched neither the line widths nor
-        // the DPI scale (the "staircase" look).
-        const char* lines[3] = { tr(Str::EmptyNoFile1), tr(Str::EmptyNoFile2),
-                                 tr(Str::EmptyNoFile3) };
-        const float lh = ImGui::GetTextLineHeight();
-        const float step = lh + ImGui::GetStyle().ItemSpacing.y;
-        const float block_h = 3.0f * lh + 2.0f * ImGui::GetStyle().ItemSpacing.y;
-        float y = (avail.y - block_h) * 0.5f;
-        for (const char* line : lines) {
-            const float x = (avail.x - ImGui::CalcTextSize(line).x) * 0.5f;
-            ImGui::SetCursorPos(ImVec2(x, y));
-            ImGui::TextDisabled("%s", line);
-            y += step;
-        }
-        return;
-    }
-
-    // Pick the source image for the current frame (see pick_display_image):
-    // current frame, else thumbnail; while a layer WITH an isolated preview is
-    // hidden, the lower-resolution visible-layer composite instead.
-    int key = App::kDocThumbTexKey;
-    float comp_scale = 1.0f;
-    const RgbaImage* img = pick_display_image(app, &key, &comp_scale);
-    if (!img || img->empty()) {
-        ImGui::TextDisabled("%s", tr(Str::EmptyNoPreview));
-        return;
-    }
-
-    // Apply zoom `z2eff` so that the image-space point `c` (expressed at the
-    // CURRENT effective zoom) stays under viewport point `vp` (pixels from
-    // `origin`). Axes where the zoomed image fits re-center; the others clamp
-    // pan with the same no-empty-space rule as drag-pan.
-    auto apply_zoom = [&](float z2eff, const ImVec2& c, const ImVec2& vp) {
-        const float zmin = App::kZoomMin * comp_scale;
-        const float zmax = App::kZoomMax * comp_scale;
-        if (z2eff < zmin) z2eff = zmin;
-        if (z2eff > zmax) z2eff = zmax;
-        const float dx = (float)img->width * z2eff;
-        const float dy = (float)img->height * z2eff;
-        const float px = vp.x - c.x * z2eff;
-        const float py = vp.y - c.y * z2eff;
-        app.pan_x = (dx <= avail.x) ? (avail.x - dx) * 0.5f
-                                    : std::clamp(px, avail.x - dx, 0.0f);
-        app.pan_y = (dy <= avail.y) ? (avail.y - dy) * 0.5f
-                                    : std::clamp(py, avail.y - dy, 0.0f);
+    auto apply_zoom = [&](float z2eff, const ImVec2& anchor, const ImVec2& vp) {
+        z2eff = std::clamp(z2eff, App::kZoomMin * comp_scale, App::kZoomMax * comp_scale);
+        app.pan_x = vp.x - anchor.x * z2eff;
+        app.pan_y = vp.y - anchor.y * z2eff;
+        clamp_pan(app.pan_x, (float)img->width * z2eff, avail.x);
+        clamp_pan(app.pan_y, (float)img->height * z2eff, avail.y);
         app.zoom = z2eff / comp_scale;
     };
 
     float zcur = app.zoom * comp_scale;
-    void* tex = renderer.texture_for(*img, key);
     ImVec2 disp((float)img->width * zcur, (float)img->height * zcur);
+    clamp_pan(app.pan_x, disp.x, avail.x);
+    clamp_pan(app.pan_y, disp.y, avail.y);
 
-    // --- drag-to-pan (only effective when the image is larger than view) ---
-    bool hovered = ImGui::IsWindowHovered();
-    bool dragging = hovered && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 2.0f);
-    if (dragging) {
-        ImVec2 d = ImGui::GetIO().MouseDelta;
-        app.pan_x += d.x;
-        app.pan_y += d.y;
-    }
-    if (hovered) {
-        ImGui::SetMouseCursor(dragging ? ImGuiMouseCursor_ResizeAll
-                                       : ImGuiMouseCursor_Hand);
-    }
-    // Clamp pan so the image always fills / spans the viewport — never leaving
-    // empty space beyond its own edges (no out-of-bounds panning).
-    if (disp.x > avail.x)
-        app.pan_x = std::clamp(app.pan_x, avail.x - disp.x, 0.0f);
-    else
-        app.pan_x = 0.0f;
-    if (disp.y > avail.y)
-        app.pan_y = std::clamp(app.pan_y, avail.y - disp.y, 0.0f);
-    else
-        app.pan_y = 0.0f;
+    const ImVec2 pos(image_origin(disp.x, avail.x, app.pan_x),
+                     image_origin(disp.y, avail.y, app.pan_y));
+    const ImVec2 ip0(origin.x + pos.x, origin.y + pos.y);
+    const ImVec2 ip1(ip0.x + disp.x, ip0.y + disp.y);
+    draw_checker(dl, renderer, dark, ip0, ip1, 10.0f * sc);
+    dl->AddImage(renderer.texture_for(*img, key), ip0, ip1);
+    dl->AddRect(ImVec2(ip0.x - 1.0f, ip0.y - 1.0f),
+                ImVec2(ip1.x + 1.0f, ip1.y + 1.0f), c.img_frame, 0.0f, 0, 1.0f);
 
-    // Image origin at the CURRENT zoom (needed to find the content point the
-    // zoom should anchor on). Same rules as the final position below.
-    ImVec2 pos1;
-    pos1.x = (disp.x <= avail.x) ? (avail.x - disp.x) * 0.5f : app.pan_x;
-    pos1.y = (disp.y <= avail.y) ? (avail.y - disp.y) * 0.5f : app.pan_y;
-
-    // Mouse wheel = zoom anchored at the cursor (1.1x per notch): the image
-    // point under the mouse stays under the mouse across the zoom.
-    if (wheel != 0.0f) {
-        const float factor = (wheel > 0.0f) ? 1.1f : (1.0f / 1.1f);
-        const ImVec2 vp(ImGui::GetIO().MousePos.x - origin.x,
-                        ImGui::GetIO().MousePos.y - origin.y);
-        const ImVec2 c((vp.x - pos1.x) / zcur, (vp.y - pos1.y) / zcur);
-        apply_zoom(zcur * factor, c, vp);
-        zcur = app.zoom * comp_scale;
-        disp = ImVec2((float)img->width * zcur, (float)img->height * zcur);
-    }
-
-    // Base position: centered when the image fits, panned (within clamp) when
-    // it is larger than the preview area.
-    ImVec2 pos;
-    pos.x = (disp.x <= avail.x) ? (avail.x - disp.x) * 0.5f : app.pan_x;
-    pos.y = (disp.y <= avail.y) ? (avail.y - disp.y) * 0.5f : app.pan_y;
-
-    ImVec2 cur = ImGui::GetCursorPos();
-    ImGui::SetCursorPos(ImVec2(cur.x + pos.x, cur.y + pos.y));
-    ImGui::Image(tex, disp);
-    ImGui::SetCursorPos(cur);
-
-    // Zoom badge (top-left). Text color follows the theme: on the light theme
-    // the badge often floats over the (light) canvas, not the image.
-    char zoom_label[32];
-    snprintf(zoom_label, sizeof(zoom_label), "%.0f%%", app.zoom * 100.0f);
-    const float sc = ui_scale();
-    const bool dark = is_dark_theme(app.theme_mode);
-    const ImVec4 badge_col = dark ? ImVec4(0.95f, 0.95f, 0.95f, 0.9f)
-                                  : ImVec4(0.12f, 0.12f, 0.15f, 0.88f);
-    ImGui::SetCursorPos(ImVec2(cur.x + 8.0f * sc, cur.y + 8.0f * sc));
-    ImGui::TextColored(badge_col, "%s", zoom_label);
-    ImGui::SetCursorPos(cur);
-
-    // Frame counter overlay (only when animating).
-    if (app.frame_count() > 1) {
-        char badge[32];
-        snprintf(badge, sizeof(badge), "%d / %d",
-                 app.current_frame + 1, app.frame_count());
-        ImGui::SetCursorPos(ImVec2(cur.x + 8.0f * sc,
-                                   cur.y + 8.0f * sc + ImGui::GetTextLineHeight() + 4.0f * sc));
-        ImGui::TextColored(badge_col, "%s", badge);
-        ImGui::SetCursorPos(cur);
-    }
-
-    // Zoom controls (absolute, top-right corner — same positioning approach as
-    // before, just moved from bottom-right and restyled: compact, rounded,
-    // translucent so they don't fight the image for attention).
-    if (app.has_document()) {
-        const float sc = ui_scale();
-        const float pad = 6.0f * sc;   // inner padding
-        const float gap = 3.0f * sc;   // between buttons
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(pad, 3.0f * sc));
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 5.0f * sc);
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(gap, 0));
-        ImGui::PushStyleColor(ImGuiCol_Button,        ImVec4(0.0f, 0.0f, 0.0f, 0.40f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.30f, 0.42f, 0.92f, 0.75f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive,  ImVec4(0.22f, 0.32f, 0.78f, 0.85f));
-        ImGui::PushStyleColor(ImGuiCol_Text,          ImVec4(0.95f, 0.95f, 0.95f, 1.0f));
-
-        // Layout right-to-left so "+" sits at the far right: [适应] [1:1] [-] [+]
-        const char* labels[] = { tr(Str::ZoomFit), "1:1", "-", "+" };
-        float widths[4];
-        float total = 0.0f;
-        for (int i = 0; i < 4; i++) {
-            widths[i] = ImGui::CalcTextSize(labels[i]).x + pad * 2.0f;
-            total += widths[i];
+    // Top-left high-contrast info pill: [477% | 12 / 72]
+    float left_end_x = origin.x + 12.0f * sc;
+    {
+        char zoom_txt[24], frame_txt[32];
+        snprintf(zoom_txt, sizeof(zoom_txt), "%.0f%%", app.zoom * 100.0f);
+        const bool multi = app.frame_count() > 1;
+        if (multi) snprintf(frame_txt, sizeof(frame_txt), "%d / %d",
+                            app.current_frame + 1, app.frame_count());
+        const float fs = ImGui::GetFontSize() * 0.86f;
+        const ImVec2 zsz = ImGui::GetFont()->CalcTextSizeA(fs, FLT_MAX, 0.0f, zoom_txt);
+        const ImVec2 fsz = multi ? ImGui::GetFont()->CalcTextSizeA(fs, FLT_MAX, 0.0f, frame_txt)
+                                 : ImVec2(0, 0);
+        const float px = 10.0f * sc, ph = 26.0f * sc, sep_gap = 15.0f * sc;
+        const float pw = px * 2.0f + zsz.x + (multi ? sep_gap + fsz.x : 0.0f);
+        const ImVec2 p0(origin.x + 12.0f * sc, origin.y + 12.0f * sc);
+        const ImVec2 p1(p0.x + pw, p0.y + ph);
+        dl->AddRectFilled(p0, p1, c.pill_bg, 7.0f * sc);
+        dl->AddRect(p0, p1, c.pill_border, 7.0f * sc, 0, 1.0f);
+        dl->AddText(ImGui::GetFont(), fs,
+                    ImVec2(p0.x + px, p0.y + (ph - zsz.y) * 0.5f), c.pill_text, zoom_txt);
+        if (multi) {
+            const float sx = p0.x + px + zsz.x + sep_gap * 0.5f;
+            dl->AddLine(ImVec2(sx, p0.y + 6.0f * sc), ImVec2(sx, p1.y - 6.0f * sc),
+                        c.pill_border, 1.0f);
+            dl->AddText(ImGui::GetFont(), fs,
+                        ImVec2(p0.x + px + zsz.x + sep_gap, p0.y + (ph - fsz.y) * 0.5f),
+                        c.pill_text, frame_txt);
         }
-        total += gap * 3.0f;
-        float x = avail.x - total - 8.0f * sc;
-        const float y = 8.0f * sc;
-        ImGui::SetCursorPos(ImVec2(x, y));
+        left_end_x = p1.x;
+    }
 
-        // Button zooms anchor at the viewport center: the content point
-        // currently at the center stays there (mouse wheel anchors at the
-        // cursor instead — see apply_zoom above).
+    // Top-right unified floating zoom pill: [Fit | 1:1 | - | +]
+    float right_start_x = origin.x + avail.x - 12.0f * sc;
+    {
+        const float fs = ImGui::GetFontSize() * 0.86f;
+        const char* fit_lbl = tr(Str::ZoomFit);
+        const ImVec2 fsz = ImGui::GetFont()->CalcTextSizeA(fs, FLT_MAX, 0.0f, fit_lbl);
+        const ImVec2 osz = ImGui::GetFont()->CalcTextSizeA(fs, FLT_MAX, 0.0f, "1:1");
+        const float seg_h = 26.0f * sc;
+        const float seg_w[4] = { fsz.x + 18.0f * sc, osz.x + 16.0f * sc, 26.0f * sc, 26.0f * sc };
+        const float total_w = seg_w[0] + seg_w[1] + seg_w[2] + seg_w[3];
+        const ImVec2 b0(origin.x + avail.x - total_w - 12.0f * sc, origin.y + 12.0f * sc);
+        const ImVec2 b1(b0.x + total_w, b0.y + seg_h);
+        right_start_x = b0.x;
+
+        dl->AddRectFilled(b0, b1, c.pill_bg, 7.0f * sc);
+
         auto zoom_centered = [&](float z2eff) {
-            const float z = app.zoom * comp_scale;
             const ImVec2 vp(avail.x * 0.5f, avail.y * 0.5f);
-            const ImVec2 c((vp.x - pos.x) / z, (vp.y - pos.y) / z);
-            apply_zoom(z2eff, c, vp);
+            apply_zoom(z2eff, ImVec2((vp.x - pos.x) / zcur, (vp.y - pos.y) / zcur), vp);
         };
 
-        // Fit
-        if (ImGui::Button(labels[0])) {
-            float sx = avail.x / (float)img->width;
-            float sy = avail.y / (float)img->height;
-            zoom_centered(std::min(sx, sy));
+        float cur_x = b0.x;
+        const char* ids[4] = { "##z_fit", "##z_11", "##z_out", "##z_in" };
+        for (int i = 0; i < 4; ++i) {
+            const ImVec2 s0(cur_x, b0.y);
+            const ImVec2 s1(cur_x + seg_w[i], b1.y);
+            ImGui::SetCursorScreenPos(s0);
+            const bool clicked = ImGui::InvisibleButton(ids[i], ImVec2(seg_w[i], seg_h));
+            const bool hov = ImGui::IsItemHovered();
+            if (hov) {
+                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                ImDrawFlags flags = (i == 0) ? ImDrawFlags_RoundCornersLeft
+                                  : (i == 3) ? ImDrawFlags_RoundCornersRight
+                                             : ImDrawFlags_RoundCornersNone;
+                dl->AddRectFilled(s0, s1, c.pill_hover, 7.0f * sc, flags);
+            }
+            if (i > 0) {
+                dl->AddLine(ImVec2(s0.x, b0.y + 5.0f * sc), ImVec2(s0.x, b1.y - 5.0f * sc),
+                            c.pill_border, 1.0f);
+            }
+            const float cx = (s0.x + s1.x) * 0.5f;
+            const float cy = (s0.y + s1.y) * 0.5f;
+            if (i == 0) {
+                dl->AddText(ImGui::GetFont(), fs,
+                            ImVec2(cx - fsz.x * 0.5f, cy - fsz.y * 0.5f), c.pill_text, fit_lbl);
+                if (clicked) {
+                    const float pad = 24.0f * sc;
+                    const float aw = std::max(16.0f, avail.x - pad * 2.0f);
+                    const float ah = std::max(16.0f, avail.y - pad * 2.0f);
+                    zoom_centered(std::min(aw / (float)img->width, ah / (float)img->height));
+                }
+            } else if (i == 1) {
+                dl->AddText(ImGui::GetFont(), fs,
+                            ImVec2(cx - osz.x * 0.5f, cy - osz.y * 0.5f), c.pill_text, "1:1");
+                if (clicked) zoom_centered(comp_scale);
+            } else if (i == 2) {
+                const float r = 4.5f * sc;
+                dl->AddLine(ImVec2(cx - r, cy), ImVec2(cx + r, cy), c.pill_text,
+                            std::max(1.3f, 1.5f * sc));
+                if (clicked) zoom_centered(zcur / 1.25f);
+            } else {
+                const float r = 4.5f * sc;
+                const float lw = std::max(1.3f, 1.5f * sc);
+                dl->AddLine(ImVec2(cx - r, cy), ImVec2(cx + r, cy), c.pill_text, lw);
+                dl->AddLine(ImVec2(cx, cy - r), ImVec2(cx, cy + r), c.pill_text, lw);
+                if (clicked) zoom_centered(zcur * 1.25f);
+            }
+            cur_x += seg_w[i];
         }
-        ImGui::SameLine();
-        if (ImGui::Button(labels[1])) zoom_centered(comp_scale);   // 1:1
-        ImGui::SameLine();
-        if (ImGui::Button(labels[2])) zoom_centered(app.zoom * comp_scale / 1.25f);
-        ImGui::SameLine();
-        if (ImGui::Button(labels[3])) zoom_centered(app.zoom * comp_scale * 1.25f);
-
-        ImGui::PopStyleColor(4);
-        ImGui::PopStyleVar(3);
-        ImGui::SetCursorPos(cur);
+        dl->AddRect(b0, b1, c.pill_border, 7.0f * sc, 0, 1.0f);
     }
 
-    // Bird's-eye minimap overlay (bottom-right; draggable, click to pan).
-    // Uses the final image position/zoom computed above so the viewport
-    // rectangle always matches what is actually on screen.
+    draw_view_mode_pill(app, dl, origin, avail, left_end_x, right_start_x, c, sc);
+
     if (app.show_minimap)
-        draw_minimap(app, renderer, *img, key, avail, pos, disp, zcur);
+        draw_minimap(app, renderer, dark, c, *img, key, avail, pos, disp, zcur);
+
+    // Handle 2D pan/zoom AFTER floating pills & minimap so pill clicks never pan.
+    static bool s_2d_drag = false;
+    const bool hovered = ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows);
+    const bool over_ui = ImGui::IsAnyItemHovered() || ImGui::IsAnyItemActive();
+    if (hovered && !over_ui && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+        s_2d_drag = true;
+    if (!ImGui::IsMouseDown(ImGuiMouseButton_Left))
+        s_2d_drag = false;
+    if (s_2d_drag) {
+        app.pan_x += ImGui::GetIO().MouseDelta.x;
+        app.pan_y += ImGui::GetIO().MouseDelta.y;
+        clamp_pan(app.pan_x, disp.x, avail.x);
+        clamp_pan(app.pan_y, disp.y, avail.y);
+        ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
+    } else if (hovered && !over_ui) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    }
+    if (hovered && !over_ui && wheel != 0.0f) {
+        const ImVec2 vp(ImGui::GetIO().MousePos.x - origin.x,
+                        ImGui::GetIO().MousePos.y - origin.y);
+        apply_zoom(zcur * (wheel > 0.0f ? 1.1f : (1.0f / 1.1f)),
+                   ImVec2((vp.x - pos.x) / zcur, (vp.y - pos.y) / zcur), vp);
+    }
 }
 
-// ---- playback bar -----------------------------------------------------------
-static void draw_playback(App& app) {
+// ---- playback bar & custom filmstrip ----------------------------------------
+static void draw_playback(App& app, const UiColors& c) {
+    const float sc = ui_scale();
     const int n = app.frame_count();
-    const bool has = n > 0;
+    const bool disabled = (n <= 0);
+    const float btn_h = 26.0f * sc;
+    const float sq_w = 28.0f * sc;
+    const float gap = 5.0f * sc;
 
-    if (!has) ImGui::BeginDisabled();
-
-    if (ImGui::Button(app.playing ? tr(Str::Pause) : tr(Str::Play))) {
+    // Primary accent Play/Pause button with vector triangle / pause bars.
+    const char* play_lbl = app.playing ? tr(Str::Pause) : tr(Str::Play);
+    const float fs = ImGui::GetFontSize() * 0.90f;
+    const ImVec2 lsz = ImGui::GetFont()->CalcTextSizeA(fs, FLT_MAX, 0.0f, play_lbl);
+    const float play_w = 12.0f * sc + 12.0f * sc + lsz.x + 12.0f * sc;
+    if (ImGui::InvisibleButton("##play_btn", ImVec2(play_w, btn_h)) && !disabled) {
         app.playing = !app.playing;
         app.play_accum = 0.0;
     }
-    ImGui::SameLine();
-    if (ImGui::Button(tr(Str::Stop))) {
-        app.stop_playback();
+    {
+        const bool hov = !disabled && ImGui::IsItemHovered();
+        if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        const ImVec2 mn = ImGui::GetItemRectMin(), mx = ImGui::GetItemRectMax();
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->AddRectFilled(mn, mx,
+                          disabled ? c.card_bg : (hov ? c.accent_hover : c.accent), 6.0f * sc);
+        const ImU32 fg = disabled ? c.text_muted : IM_COL32(255, 255, 255, 255);
+        const float ix = mn.x + 13.0f * sc;
+        const float iy = (mn.y + mx.y) * 0.5f;
+        if (app.playing) {
+            dl->AddRectFilled(ImVec2(ix - 3.5f * sc, iy - 4.5f * sc),
+                              ImVec2(ix - 0.8f * sc, iy + 4.5f * sc), fg, 0.8f * sc);
+            dl->AddRectFilled(ImVec2(ix + 1.2f * sc, iy - 4.5f * sc),
+                              ImVec2(ix + 3.9f * sc, iy + 4.5f * sc), fg, 0.8f * sc);
+        } else {
+            dl->AddTriangleFilled(ImVec2(ix - 3.0f * sc, iy - 4.8f * sc),
+                                  ImVec2(ix - 3.0f * sc, iy + 4.8f * sc),
+                                  ImVec2(ix + 4.6f * sc, iy), fg);
+        }
+        dl->AddText(ImGui::GetFont(), fs,
+                    ImVec2(mn.x + 23.0f * sc, iy - lsz.y * 0.5f), fg, play_lbl);
     }
-    ImGui::SameLine();
-    if (ImGui::Button("|<<")) { app.current_frame = 0; }
-    ImGui::SameLine();
-    if (ImGui::Button("<"))  { app.current_frame = (app.current_frame + n - 1) % n; }
-    ImGui::SameLine();
-    if (ImGui::Button(">"))  { app.current_frame = (app.current_frame + 1) % n; }
-    ImGui::SameLine();
-    if (ImGui::Button(">|")) { app.current_frame = n - 1; }
 
-    if (has) {
-        // Display 1-based frame index so it matches the badge overlay.
+    ImGui::SameLine(0.0f, gap);
+    if (transport_icon_btn("##stop", sq_w, btn_h, 0, disabled, c)) app.stop_playback();
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr(Str::Stop));
+    ImGui::SameLine(0.0f, gap);
+    if (transport_icon_btn("##first", sq_w, btn_h, 1, disabled, c)) app.current_frame = 0;
+    ImGui::SameLine(0.0f, gap);
+    if (transport_icon_btn("##prev", sq_w, btn_h, 2, disabled, c))
+        app.current_frame = (app.current_frame + n - 1) % n;
+    ImGui::SameLine(0.0f, gap);
+    if (transport_icon_btn("##next", sq_w, btn_h, 3, disabled, c))
+        app.current_frame = (app.current_frame + 1) % n;
+    ImGui::SameLine(0.0f, gap);
+    if (transport_icon_btn("##last", sq_w, btn_h, 4, disabled, c)) app.current_frame = n - 1;
+
+    if (!disabled) {
+        ImGui::SameLine(0.0f, 14.0f * sc);
         int f = app.current_frame + 1;
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(90.0f * ui_scale());
-        char frame_label[32];
-        snprintf(frame_label, sizeof(frame_label), "%s", tr(Str::FrameSliderFmt));
-        if (ImGui::SliderInt("##frame", &f, 1, n, frame_label)) {
+        const float slider_w = std::max(100.0f * sc, ImGui::GetContentRegionAvail().x - 86.0f * sc);
+        ImGui::SetNextItemWidth(std::min(240.0f * sc, slider_w));
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4.0f * sc, 4.5f * sc));
+        ImGui::PushStyleVar(ImGuiStyleVar_GrabMinSize, 12.0f * sc);
+        if (ImGui::SliderInt("##frame", &f, 1, n, "")) {
             app.current_frame = f - 1;
             app.play_accum = 0.0;
         }
+        ImGui::PopStyleVar(2);
+        ImGui::SameLine(0.0f, 10.0f * sc);
+        char readout[32];
+        snprintf(readout, sizeof(readout), "%d / %d", app.current_frame + 1, n);
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (btn_h - ImGui::GetTextLineHeight()) * 0.5f);
+        ImGui::TextColored(c.text_muted_vec, "%s", readout);
     }
-
-    if (!has) ImGui::EndDisabled();
 }
 
-// ---- filmstrip: one thumbnail per frame -------------------------------------
-static void draw_filmstrip(App& app, Renderer& renderer) {
+static void draw_filmstrip(App& app, Renderer& renderer, bool dark, const UiColors& c) {
     const int n = app.frame_count();
     if (n == 0) {
-        ImGui::TextDisabled("%s", tr(Str::EmptyNoFrames));
+        ImGui::TextColored(c.text_muted_vec, "%s", tr(Str::EmptyNoFrames));
         return;
     }
-    // No visible scrollbar: the mouse wheel scrolls the strip horizontally
-    // (handled below), so a scrollbar never appears even with many frames.
     const float sc = ui_scale();
-    ImGui::BeginChild("strip_scroll", ImVec2(0, 0), false,
-                      ImGuiWindowFlags_NoScrollbar);
+    ImGui::BeginChild("strip_scroll", ImVec2(0, 0), false, ImGuiWindowFlags_NoScrollbar);
     if (ImGui::IsWindowHovered() && !ImGui::IsAnyItemActive()) {
-        float w = ImGui::GetIO().MouseWheel;
-        if (w != 0.0f) {
-            ImGui::SetScrollX(ImGui::GetScrollX() + w * 56.0f * sc);
-        }
+        if (float w = ImGui::GetIO().MouseWheel; w != 0.0f)
+            ImGui::SetScrollX(ImGui::GetScrollX() - w * 72.0f * sc);
     }
-    const float thumb_h = 64.0f * sc;
-    for (int i = 0; i < n; i++) {
-        ImGui::BeginGroup();
-        const RgbaImage& img = app.doc.frame_images[i].image;
-        if (img.empty()) { ImGui::EndGroup(); continue; }
-        void* tex = renderer.texture_for(img, i);
-        float w = img.height > 0 ? img.width * (thumb_h / (float)img.height)
-                                 : 64.0f * sc;
-        if (w < 1.0f) w = 1.0f;
+    const float card_h = std::max(54.0f * sc, ImGui::GetContentRegionAvail().y - 2.0f * sc);
+    const float card_w = card_h;
+    const float pad = 4.0f * sc;
+    const float inner = card_h - pad * 2.0f;
+    const float badge_fs = ImGui::GetFontSize() * 0.72f;
+    const float card_gap = 8.0f * sc;
+    const float stride = card_w + card_gap;
+    ImDrawList* dl = ImGui::GetWindowDrawList();
 
+    const bool is_v14 = (app.doc.v14 != nullptr);
+    const bool is_vox = (app.doc.voxel != nullptr);
+    const bool pre_fit = is_v14 || is_vox;
+    app.filmstrip_pending = false;
+    int thumb_budget = 3;
+    const float scroll_x = ImGui::GetScrollX();
+    const float vis_w = ImGui::GetContentRegionAvail().x;
+    const int first = std::max(0, (int)floorf(scroll_x / stride) - 1);
+    const int last = std::min(n - 1, (int)ceilf((scroll_x + vis_w) / stride) + 1);
+    if (first > 0) {
+        ImGui::Dummy(ImVec2(first * stride, card_h));
+        ImGui::SameLine(0.0f, 0.0f);
+    }
+
+    for (int i = first; i <= last; ++i) {
+        const RgbaImage& img = app.doc.frame_images[i].image;
+        if (img.empty()) continue;
+
+        ImGui::PushID(i);
+        const bool clicked = ImGui::InvisibleButton("##f", ImVec2(card_w, card_h));
+        const bool hov = ImGui::IsItemHovered();
         const bool cur = (app.current_frame == i);
-        if (cur) {
-            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.45f, 0.55f, 0.95f, 1.0f));
-            ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 2.0f);
-            ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 0.85f, 0.25f, 1.0f));
+        if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        if (clicked) { app.current_frame = i; app.play_accum = 0.0; }
+
+        const int dms = app.effective_frame_duration_ms(i);
+        if (hov)
+            ImGui::SetTooltip(tr(Str::FilmstripTooltip), i + 1, dms,
+                              tr(app.doc.frame_images[i].duration_ms > 0
+                                     ? Str::TooltipExplicit : Str::TooltipDefault));
+
+        const ImVec2 mn = ImGui::GetItemRectMin(), mx = ImGui::GetItemRectMax();
+        dl->AddRectFilled(mn, mx, cur ? c.accent_tint : (hov ? c.card_hover : c.card_bg), 6.0f * sc);
+
+        // Square inner checkerboard box; v1.4 textures are already square-fitted
+        // via fit_square_nearest, so drawing full-box preserves true aspect ratio.
+        const ImVec2 tp0(mn.x + pad, mn.y + pad);
+        const ImVec2 tp1(tp0.x + inner, tp0.y + inner);
+        draw_checker(dl, renderer, dark, tp0, tp1, 6.0f * sc);
+        void* ftex = is_vox ? app.voxel_filmstrip_texture(renderer, i, thumb_budget)
+                   : is_v14 ? app.v14_filmstrip_texture(renderer, i, thumb_budget)
+                            : renderer.texture_for(img, i);
+        if (ftex) {
+            if (pre_fit) {
+                dl->AddImage(ftex, tp0, tp1);
+            } else {
+                const float k = std::min(inner / (float)img.width, inner / (float)img.height);
+                const ImVec2 isz((float)img.width * k, (float)img.height * k);
+                const ImVec2 ip0(tp0.x + (inner - isz.x) * 0.5f,
+                                 tp0.y + (inner - isz.y) * 0.5f);
+                dl->AddImage(ftex, ip0, ImVec2(ip0.x + isz.x, ip0.y + isz.y));
+            }
         }
-        char id[32];
-        snprintf(id, sizeof(id), "##frame_%d", i);
-        if (ImGui::ImageButton(id, tex, ImVec2(w, thumb_h),
-                               ImVec2(0, 0), ImVec2(1, 1),
-                               ImVec4(0, 0, 0, 0))) {
-            app.current_frame = i;
-            app.play_accum = 0.0;
-        }
-        // Tooltip is bound to the thumbnail button (the last widget drawn
-        // before this check).
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip(tr(Str::FilmstripTooltip), i + 1,
-                              app.effective_frame_duration_ms(i),
-                              app.doc.frame_images[i].duration_ms > 0
-                                  ? tr(Str::TooltipExplicit)
-                                  : tr(Str::TooltipDefault));
-        if (cur) {
-            ImGui::PopStyleColor(2);
-            ImGui::PopStyleVar();
-        }
-        // Per-frame duration badge: absolute positioned in the bottom-right
-        // corner of the thumbnail so it never affects layout or scrollbars.
-        int dms = app.effective_frame_duration_ms(i);
-        char cap[24];
-        snprintf(cap, sizeof(cap), "%dms", dms);
-        ImVec2 btn_min = ImGui::GetItemRectMin();   // screen coords
-        ImVec2 cap_sz  = ImGui::CalcTextSize(cap);
-        const float pad_x = 4.0f * sc, pad_y = 2.0f * sc;
-        const float cx = btn_min.x + w - cap_sz.x - pad_x;
-        const float cy = btn_min.y + thumb_h - ImGui::GetTextLineHeight() - pad_y - 1.0f;
-        ImDrawList* dl = ImGui::GetWindowDrawList();
-        dl->AddRectFilled(
-            ImVec2(cx - 2.0f, cy - 1.0f),
-            ImVec2(cx + cap_sz.x + 2.0f, cy + ImGui::GetTextLineHeight() + 1.0f),
-            IM_COL32(0, 0, 0, 150), 3.0f);
-        dl->AddText(ImVec2(cx, cy), IM_COL32(255, 255, 255, 235), cap);
-        ImGui::EndGroup();
-        if (i < n - 1) ImGui::SameLine();
+
+        if (cur)
+            dl->AddRect(mn, mx, c.accent, 6.0f * sc, 0, 2.0f * sc);
+        else
+            dl->AddRect(mn, mx, hov ? c.text_muted : c.divider, 6.0f * sc, 0, 1.0f);
+
+        // Top-left frame index pill
+        char idx_cap[16];
+        snprintf(idx_cap, sizeof(idx_cap), "%d", i + 1);
+        const ImVec2 isz_t = ImGui::GetFont()->CalcTextSizeA(badge_fs, FLT_MAX, 0.0f, idx_cap);
+        const ImVec2 i0(mn.x + 4.0f * sc, mn.y + 4.0f * sc);
+        dl->AddRectFilled(i0, ImVec2(i0.x + isz_t.x + 7.0f * sc, i0.y + isz_t.y + 3.0f * sc),
+                          cur ? c.accent : c.badge_bg, 3.0f * sc);
+        dl->AddText(ImGui::GetFont(), badge_fs,
+                    ImVec2(i0.x + 3.5f * sc, i0.y + 1.5f * sc), c.badge_text, idx_cap);
+
+        // Bottom-right duration pill
+        char dur_cap[20];
+        snprintf(dur_cap, sizeof(dur_cap), "%dms", dms);
+        const ImVec2 dsz = ImGui::GetFont()->CalcTextSizeA(badge_fs, FLT_MAX, 0.0f, dur_cap);
+        const ImVec2 d1(mx.x - 4.0f * sc, mx.y - 4.0f * sc);
+        const ImVec2 d0(d1.x - dsz.x - 7.0f * sc, d1.y - dsz.y - 3.0f * sc);
+        dl->AddRectFilled(d0, d1, c.badge_bg, 3.0f * sc);
+        dl->AddText(ImGui::GetFont(), badge_fs,
+                    ImVec2(d0.x + 3.5f * sc, d0.y + 1.5f * sc), c.badge_text, dur_cap);
+
+        ImGui::PopID();
+        if (i < last) ImGui::SameLine(0.0f, card_gap);
+    }
+    if (last < n - 1) {
+        ImGui::SameLine(0.0f, card_gap);
+        ImGui::Dummy(ImVec2((n - 1 - last) * stride - card_gap, card_h));
     }
     ImGui::EndChild();
 }
 
-// ---- right: metadata (all available attributes; empty ones skipped) ---------
-static void draw_metadata_panel(App& app) {
+// ---- right column: spec chips, metadata & layers ----------------------------
+static void draw_spec_chip(ImDrawList* dl, const UiColors& c, const ImVec2& p0,
+                           const ImVec2& p1, const char* label, const char* value) {
+    const float sc = ui_scale();
+    dl->AddRectFilled(p0, p1, c.card_bg, 6.0f * sc);
+    dl->AddRect(p0, p1, c.divider, 6.0f * sc, 0, 1.0f);
+    const float lfs = ImGui::GetFontSize() * 0.76f;
+    const float vfs = ImGui::GetFontSize() * 0.94f;
+    dl->AddText(ImGui::GetFont(), lfs, ImVec2(p0.x + 8.0f * sc, p0.y + 5.0f * sc),
+                c.text_muted, label);
+    dl->AddText(ImGui::GetFont(), vfs, ImVec2(p0.x + 8.0f * sc, p0.y + 6.0f * sc + lfs + 2.0f * sc),
+                c.text_primary, value);
+}
+
+static void draw_metadata_panel(App& app, const UiColors& c) {
+    const float sc = ui_scale();
     if (!app.has_document()) {
-        ImGui::TextDisabled("%s", tr(Str::EmptyNoFile1));
+        ImGui::TextColored(c.text_muted_vec, "%s", tr(Str::EmptyNoFile1));
         return;
     }
     const auto& d = app.doc;
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float avail_w = ImGui::GetContentRegionAvail().x;
+    const float gap = 6.0f * sc;
+    const float chip_w = (avail_w - gap) * 0.5f;
+    const float chip_h = 44.0f * sc;
+    const ImVec2 s0 = ImGui::GetCursorScreenPos();
 
-    // Labeled key/value row; only rendered when the value is non-empty.
-    auto kv = [](const char* label, const std::string& v) {
-        if (!v.empty()) ImGui::TextWrapped("%s: %s", label, v.c_str());
+    char size_val[48] = "-", frames_val[16], layers_val[16], ver_val[32] = "-";
+    if (d.scene.width > 0 && d.scene.height > 0) {
+        if (d.scene.depth > 0)
+            snprintf(size_val, sizeof(size_val), "%dx%dx%d",
+                     d.scene.width, d.scene.height, d.scene.depth);
+        else
+            snprintf(size_val, sizeof(size_val), "%dx%d", d.scene.width, d.scene.height);
+    }
+    snprintf(frames_val, sizeof(frames_val), "%d", app.frame_count());
+    snprintf(layers_val, sizeof(layers_val), "%d", (int)d.layers.size());
+    if (d.version_major > 0) {
+        if (d.version_minor > 0)
+            snprintf(ver_val, sizeof(ver_val), "v%d.%d", d.version_major, d.version_minor);
+        else
+            snprintf(ver_val, sizeof(ver_val), "v%d", d.version_major);
+    }
+
+    std::string dim_val = d.scene.dimension;
+    if (!dim_val.empty() && to_lower_ascii(dim_val).find('d') == std::string::npos) dim_val += "D";
+
+    draw_spec_chip(dl, c, s0, ImVec2(s0.x + chip_w, s0.y + chip_h),
+                   dim_val.empty() ? "PX" : dim_val.c_str(), size_val);
+    draw_spec_chip(dl, c, ImVec2(s0.x + chip_w + gap, s0.y),
+                   ImVec2(s0.x + avail_w, s0.y + chip_h), tr(Str::PanelFrames), frames_val);
+    const float r2y = s0.y + chip_h + gap;
+    draw_spec_chip(dl, c, ImVec2(s0.x, r2y),
+                   ImVec2(s0.x + chip_w, r2y + chip_h), tr(Str::PanelLayers), layers_val);
+    draw_spec_chip(dl, c, ImVec2(s0.x + chip_w + gap, r2y),
+                   ImVec2(s0.x + avail_w, r2y + chip_h), tr(Str::MetaVersion), ver_val);
+    ImGui::Dummy(ImVec2(avail_w, chip_h * 2.0f + gap + 10.0f * sc));
+
+    const float label_fs = ImGui::GetFontSize() * 0.78f;
+    auto kv = [&](const char* label, const std::string& raw, bool is_time = false) {
+        if (raw.empty()) return;
+        const std::string disp = is_time ? format_iso_short(raw) : raw;
+        const ImVec2 lp = ImGui::GetCursorScreenPos();
+        dl->AddText(ImGui::GetFont(), label_fs, lp, c.text_muted, label);
+        ImGui::Dummy(ImVec2(0.0f, label_fs + 1.0f * sc));
+        ImGui::PushTextWrapPos(ImGui::GetCursorPos().x + avail_w);
+        ImGui::TextColored(c.text_primary_vec, "%s", disp.c_str());
+        ImGui::PopTextWrapPos();
+        if (is_time && disp != raw && ImGui::IsItemHovered())
+            ImGui::SetTooltip("%s", raw.c_str());
+        ImGui::Dummy(ImVec2(0.0f, 6.0f * sc));
     };
 
-    kv(tr(Str::MetaTitle),       d.meta.title);
-    kv(tr(Str::MetaGenerator),   d.meta.generator);
-    kv(tr(Str::MetaVersion),     d.meta.version);
-    kv(tr(Str::MetaContentType), d.meta.content_type);
-    kv(tr(Str::MetaCreatedAt),   d.meta.created_at);
-    kv(tr(Str::MetaUpdatedAt),   d.meta.updated_at);
-    kv(tr(Str::MetaPalette),     d.meta.palette_id);
+    kv(tr(Str::MetaTitle),          d.meta.title);
+    kv(tr(Str::MetaGenerator),      d.meta.generator);
+    kv(tr(Str::MetaVersion),        d.meta.version);
+    kv(tr(Str::MetaContentType),    d.meta.content_type);
+    kv(tr(Str::MetaCreatedAt),      d.meta.created_at, true);
+    kv(tr(Str::MetaUpdatedAt),      d.meta.updated_at, true);
+    kv(tr(Str::MetaPalette),        d.meta.palette_id);
     kv(tr(Str::MetaPaletteVersion), d.meta.palette_version);
-
-    // 维度: normalize "2" / "2.5" / "3" -> "2D" / "2.5D" / "3D".
-    if (!d.scene.dimension.empty()) {
-        std::string dim = d.scene.dimension;
-        std::string low = dim;
-        for (auto& c : low) c = (char)::tolower((unsigned char)c);
-        if (low.find('d') == std::string::npos) dim += "D";
-        ImGui::TextWrapped("%s: %s", tr(Str::MetaDimension), dim.c_str());
+    kv(tr(Str::MetaColorDepth),     d.scene.color_depth);
+    kv(tr(Str::MetaCoordinate),     d.scene.coordinate);
+    if (d.voxel) {
+        char vbuf[32];
+        snprintf(vbuf, sizeof(vbuf), "%zu", d.voxel->total_voxels);
+        kv(tr(Str::MetaVoxels), vbuf);
+        kv(tr(Str::MetaSourcePlane), d.voxel->source_plane);
     }
-    if (d.scene.width > 0 && d.scene.height > 0)
-        ImGui::TextWrapped(tr(Str::MetaCanvasFmt), d.scene.width, d.scene.height);
-    kv(tr(Str::MetaColorDepth), d.scene.color_depth);
-    kv(tr(Str::MetaCoordinate), d.scene.coordinate);
-    if (d.version_major > 0)
-        ImGui::TextWrapped(tr(Str::MetaContainerFmt), d.version_major, d.version_minor);
-    if (d.thumbnail_preview_index >= 0)
-        ImGui::TextWrapped(tr(Str::MetaThumbIndexFmt), d.thumbnail_preview_index);
-    ImGui::TextWrapped(tr(Str::MetaFramesLayersFmt), app.frame_count(),
-                       (int)d.layers.size());
 }
 
-static void draw_layer_panel(App& app) {
+static void draw_layer_panel(App& app, const UiColors& c) {
     if (app.doc.layers.empty()) {
-        ImGui::TextDisabled("%s", tr(Str::LayersNone));
+        ImGui::TextColored(c.text_muted_vec, "%s", tr(Str::LayersNone));
         return;
     }
-    // Files with per-layer previews (texture_table flavor) can really exclude
-    // hidden layers from the picture; classic files embed only composited
-    // frames, so there the checkbox records state only.
     const bool live = app.doc.has_layer_previews();
-    for (auto& ly : app.doc.layers) {
+    const bool has_v14 = (app.doc.v14 != nullptr);
+    const bool has_vox = (app.doc.voxel != nullptr);
+    for (size_t i = 0; i < app.doc.layers.size(); ++i) {
+        auto& ly = app.doc.layers[i];
+        bool is_group = false;
+        if (has_vox && !app.doc.voxel->frames.empty() &&
+            i < app.doc.voxel->frames[0].layers.size()) {
+            is_group = app.doc.voxel->frames[0].layers[i].is_group;
+        }
         bool v = ly.visible;
-        if (ly.preview.empty()) {
-            // No isolated pixels for this layer — toggling cannot change the
-            // picture, so the checkbox is disabled with an explanation.
+        const bool can_toggle = has_vox ? !is_group : (has_v14 || !ly.preview.empty());
+        if (!can_toggle) {
             ImGui::BeginDisabled();
             ImGui::Checkbox(ly.name.c_str(), &v);
             ImGui::EndDisabled();
-            if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("%s", tr(Str::LayerNoPreview));
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr(Str::LayerNoPreview));
         } else if (ImGui::Checkbox(ly.name.c_str(), &v) && v != ly.visible) {
-            ly.visible = v;   // re-blend the composite immediately
+            ly.visible = v;
             app.mark_layers_changed();
         }
         if (!ly.visible) {
             ImGui::SameLine();
-            ImGui::TextDisabled("%s", tr(Str::LayerHidden));
+            ImGui::TextColored(c.text_muted_vec, "%s", tr(Str::LayerHidden));
         }
     }
-    ImGui::TextWrapped("%s", tr(live ? Str::LayersNoteLive : Str::LayersNote));
+    ImGui::Dummy(ImVec2(0.0f, 4.0f * ui_scale()));
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextColored(c.text_muted_vec, "%s",
+                       tr(has_vox ? Str::LayersNoteSpatial
+                                  : (live ? Str::LayersNoteLive : Str::LayersNote)));
+    ImGui::PopTextWrapPos();
+}
+
+// ---- studio dropdown menu helpers ------------------------------------------
+static bool begin_studio_menu(const char* label, float min_w, float s) {
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(6.0f * s, 6.0f * s));
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 8.0f * s);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(min_w, 0.0f), ImVec2(FLT_MAX, FLT_MAX));
+    const bool open = ImGui::BeginMenu(label);
+    if (open) {
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f * s, 2.0f * s));
+        return true;
+    }
+    ImGui::PopStyleVar(2);
+    return false;
+}
+
+static void end_studio_menu() {
+    ImGui::PopStyleVar(1); // ItemSpacing
+    ImGui::EndMenu();
+    ImGui::PopStyleVar(2); // WindowPadding, PopupRounding
+}
+
+static bool studio_menu_item(const char* label, bool selected, bool checkable,
+                             const UiColors& c) {
+    const float s = ui_scale();
+    const float h = 28.0f * s;
+    const float fs = ImGui::GetFontSize();
+    const float text_w = ImGui::GetFont()->CalcTextSizeA(fs, FLT_MAX, 0.0f, label).x;
+    const float min_row_w = text_w + (checkable ? 44.0f * s : 24.0f * s);
+    const float w = std::max(ImGui::GetContentRegionAvail().x, min_row_w);
+    const bool clicked = ImGui::InvisibleButton(label, ImVec2(w, h));
+    const bool hov = ImGui::IsItemHovered();
+    const bool act = ImGui::IsItemActive();
+    if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 mn = ImGui::GetItemRectMin(), mx = ImGui::GetItemRectMax();
+    if (act)      dl->AddRectFilled(mn, mx, c.accent_tint, 5.0f * s);
+    else if (hov) dl->AddRectFilled(mn, mx, c.card_hover, 5.0f * s);
+
+    const ImU32 fg = (hov || (checkable && selected)) ? c.text_primary : c.text_primary;
+    const float ty = mn.y + (h - fs) * 0.5f;
+    dl->AddText(ImGui::GetFont(), fs, ImVec2(mn.x + 10.0f * s, ty), fg, label);
+
+    if (checkable && selected) {
+        const float cx = mx.x - 14.0f * s;
+        const float cy = (mn.y + mx.y) * 0.5f;
+        const ImVec2 pts[3] = {
+            ImVec2(cx - 4.5f * s, cy + 0.0f * s),
+            ImVec2(cx - 1.2f * s, cy + 3.4f * s),
+            ImVec2(cx + 4.8f * s, cy - 3.2f * s),
+        };
+        dl->AddPolyline(pts, 3, c.accent, ImDrawFlags_None, std::max(1.5f, 1.8f * s));
+    }
+    if (clicked) ImGui::CloseCurrentPopup();
+    return clicked;
+}
+
+static void studio_menu_sep(const UiColors& c) {
+    const float s = ui_scale();
+    const float w = std::max(40.0f * s, ImGui::GetContentRegionAvail().x);
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const float y = floorf(p.y + 4.0f * s) + 0.5f;
+    ImGui::GetWindowDrawList()->AddLine(
+        ImVec2(p.x + 6.0f * s, y), ImVec2(p.x + w - 6.0f * s, y), c.divider, 1.0f);
+    ImGui::Dummy(ImVec2(w, 9.0f * s));
+}
+
+static void studio_menu_status(const char* label, bool active, const UiColors& c) {
+    const float s = ui_scale();
+    const float h = 24.0f * s;
+    const float fs = ImGui::GetFontSize() * 0.86f;
+    const float text_w = ImGui::GetFont()->CalcTextSizeA(fs, FLT_MAX, 0.0f, label).x;
+    const float w = std::max(ImGui::GetContentRegionAvail().x, text_w + 30.0f * s);
+    ImGui::InvisibleButton(label, ImVec2(w, h));
+    const ImVec2 mn = ImGui::GetItemRectMin();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImU32 dot = active ? IM_COL32(52, 211, 153, 255) : c.text_muted;
+    dl->AddCircleFilled(ImVec2(mn.x + 13.0f * s, mn.y + h * 0.5f), 3.2f * s, dot, 12);
+    dl->AddText(ImGui::GetFont(), fs,
+                ImVec2(mn.x + 22.0f * s, mn.y + (h - fs) * 0.5f), c.text_muted, label);
 }
 
 // ---- top-level layout -------------------------------------------------------
 void render_ui(App& app, Renderer& renderer) {
-    // One-shot on the very first frame: apply the persisted config (view
-    // toggles, panel widths, minimap offset, theme). Ran BEFORE anything
-    // draws so a light theme from config.ini is active on the first
-    // presented frame, not a dark flash.
     if (!app.view_config_applied) {
         app.view_config_applied = true;
-        const ViewConfig c = load_view_config();
-        app.show_list_panel = c.show_list;
-        app.show_info_panel = c.show_info;
-        app.show_minimap    = c.show_minimap;
-        if (c.list_w > 0.0f) app.list_panel_width = c.list_w * ui_scale();
-        if (c.info_w > 0.0f) app.info_panel_width = c.info_w * ui_scale();
-        if (c.map_ox > 0.0f) app.minimap_off_x = c.map_ox * ui_scale();
-        if (c.map_oy > 0.0f) app.minimap_off_y = c.map_oy * ui_scale();
-        app.theme_mode = theme_mode_from_int(c.theme);
+        const ViewConfig cfg = load_view_config();
+        app.show_list_panel = cfg.show_list;
+        app.show_info_panel = cfg.show_info;
+        app.show_minimap    = cfg.show_minimap;
+        const float sc = ui_scale();
+        if (cfg.list_w > 0.0f) app.list_panel_width = cfg.list_w * sc;
+        if (cfg.info_w > 0.0f) app.info_panel_width = cfg.info_w * sc;
+        if (cfg.map_ox > 0.0f) app.minimap_off_x = cfg.map_ox * sc;
+        if (cfg.map_oy > 0.0f) app.minimap_off_y = cfg.map_oy * sc;
+        app.theme_mode = theme_mode_from_int(cfg.theme);
     }
-    // Keep the renderer's theme in sync with the choice (immediate switch
-    // from the menu; live-follows the OS while theme_mode == System).
     renderer.apply_theme(app.theme_mode);
 
-    // Root window: fills the entire main viewport. Using an explicit root window
-    // prevents ImGui from falling back to the implicit "Debug##Default" window,
-    // whose position/size is saved in imgui.ini and can shrink the UI to a small
-    // panel in the corner (as seen in the bug report screenshot).
+    const bool dark = is_dark_theme(app.theme_mode);
+    const UiColors c = ui_colors(dark);
+    const float s = ui_scale();
+
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(viewport->WorkPos);
     ImGui::SetNextWindowSize(viewport->WorkSize);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 0.0f));
     ImGui::Begin("main_root", nullptr,
-                 ImGuiWindowFlags_NoTitleBar |
-                 ImGuiWindowFlags_NoResize |
-                 ImGuiWindowFlags_NoMove |
-                 ImGuiWindowFlags_NoCollapse |
-                 ImGuiWindowFlags_NoSavedSettings |
-                 ImGuiWindowFlags_NoBringToFrontOnFocus |
+                 ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                 ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
+                 ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus |
                  ImGuiWindowFlags_MenuBar);
 
-    // Menu bar lives inside the root window so content is automatically placed
-    // below it and the bar never overlaps the layout.
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f * s, 6.0f * s));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4.0f * s, 0.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 5.0f * s);
+    ImGui::PushStyleColor(ImGuiCol_Header, ImGui::ColorConvertU32ToFloat4(c.card_hover));
+    ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImGui::ColorConvertU32ToFloat4(c.card_hover));
+    ImGui::PushStyleColor(ImGuiCol_HeaderActive, ImGui::ColorConvertU32ToFloat4(c.accent_tint));
     if (ImGui::BeginMenuBar()) {
-    if (ImGui::BeginMenu(tr(Str::MenuFile))) {
-        if (ImGui::MenuItem(tr(Str::MenuOpen))) {
-            std::string p = open_file_dialog();
-            if (!p.empty()) app.load_file(p);
-        }
-        ImGui::Separator();
-#ifdef _WIN32
-        // Live association state — re-queried every time the menu opens.
-        RegState rs = query_pxb_registration();
-        // Tooltips must be attached while the status text is still ImGui's
-        // "last item": the register/unregister MenuItems below would otherwise
-        // steal IsItemHovered.
-        auto assoc_status_tooltips = [&rs]() {
-            if (!ImGui::IsItemHovered()) return;
-            std::string tip;
-            if (!rs.exe_path.empty()) tip += rs.exe_path;
-            if (rs.userchoice_override) {
-                if (!tip.empty()) tip += "\n";
-                tip += tr(Str::AssocUserChoiceHint);
+        ImGui::Dummy(ImVec2(4.0f * s, 0.0f));
+        if (begin_studio_menu(tr(Str::MenuFile), 196.0f * s, s)) {
+            if (studio_menu_item(tr(Str::MenuOpen), false, false, c)) {
+                std::string p = open_file_dialog();
+                if (!p.empty()) app.load_file(p);
             }
-            if (!tip.empty()) ImGui::SetTooltip("%s", tip.c_str());
-        };
-        if (rs.registered()) {
-            ImGui::TextDisabled("%s", tr(Str::AssocRegistered));
-            assoc_status_tooltips();
-            if (ImGui::MenuItem(tr(Str::AssocUnregister))) run_association(false);
-        } else {
-            ImGui::TextDisabled("%s", tr(Str::AssocNotRegistered));
-            assoc_status_tooltips();
-            if (ImGui::MenuItem(tr(Str::AssocRegister))) run_association(true);
-        }
-        // A machine-wide open verb still points at us: double-click may still
-        // launch the app even though the current user is clean.
-        if (rs.hklm_open_verb) {
-            ImGui::TextDisabled("%s", tr(Str::AssocSystemLevelLeftover));
-            if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("%s", tr(Str::AssocHklmLeftoverDetail));
-        }
-#else
-        ImGui::TextDisabled("%s", tr(Str::AssocWinOnly));
-#endif
-        ImGui::Separator();
-        if (ImGui::MenuItem(tr(Str::MenuQuit))) {
-            SDL_Event q;
-            q.type = SDL_EVENT_QUIT;
-            SDL_PushEvent(&q);
-        }
-        ImGui::EndMenu();
-    }
-        if (ImGui::BeginMenu(tr(Str::MenuView))) {
-            // Toggle switches for the layout panels + the preview minimap.
-            ImGui::MenuItem(tr(Str::MenuMinimap), nullptr, &app.show_minimap);
-            ImGui::MenuItem(tr(Str::MenuFileList), nullptr, &app.show_list_panel);
-            ImGui::MenuItem(tr(Str::MenuInfoLayers), nullptr, &app.show_info_panel);
-            ImGui::EndMenu();
-        }
-        if (ImGui::BeginMenu(tr(Str::MenuTheme))) {
-            // Radio-style choice; takes effect next frame via apply_theme.
-            // "Follow system" resolves against the OS on Windows and falls
-            // back to dark on other platforms (see theme.cpp).
-            if (ImGui::MenuItem(tr(Str::ThemeSystem), nullptr,
-                                app.theme_mode == ThemeMode::System))
-                app.theme_mode = ThemeMode::System;
-            if (ImGui::MenuItem(tr(Str::ThemeDark), nullptr,
-                                app.theme_mode == ThemeMode::Dark))
-                app.theme_mode = ThemeMode::Dark;
-            if (ImGui::MenuItem(tr(Str::ThemeLight), nullptr,
-                                app.theme_mode == ThemeMode::Light))
-                app.theme_mode = ThemeMode::Light;
-            ImGui::EndMenu();
-        }
-        if (ImGui::BeginMenu(tr(Str::MenuLang))) {
-            const bool zh = (current_lang() == Lang::zh);
-            if (ImGui::MenuItem(tr(Str::LangZh), nullptr, zh)) set_lang(Lang::zh);
-            if (ImGui::MenuItem(tr(Str::LangEn), nullptr, !zh)) set_lang(Lang::en);
-            ImGui::EndMenu();
-        }
-        if (ImGui::BeginMenu(tr(Str::MenuHelp))) {
-            if (ImGui::MenuItem(tr(Str::MenuAbout))) {
+            studio_menu_sep(c);
 #ifdef _WIN32
-                show_about_dialog(renderer.window_handle());   // real OS window
-#else
-                app.show_about = true;   // non-Windows fallback: ImGui window
-#endif
+            RegState rs = query_pxb_registration();
+            auto assoc_status_tooltips = [&rs]() {
+                if (!ImGui::IsItemHovered()) return;
+                std::string tip = rs.exe_path;
+                if (rs.userchoice_override) {
+                    if (!tip.empty()) tip += "\n";
+                    tip += tr(Str::AssocUserChoiceHint);
+                }
+                if (!tip.empty()) ImGui::SetTooltip("%s", tip.c_str());
+            };
+            const bool reg = rs.registered();
+            studio_menu_status(tr(reg ? Str::AssocRegistered : Str::AssocNotRegistered), reg, c);
+            assoc_status_tooltips();
+            if (studio_menu_item(tr(reg ? Str::AssocUnregister : Str::AssocRegister),
+                                 false, false, c))
+                run_association(!reg);
+            if (rs.hklm_open_verb) {
+                studio_menu_status(tr(Str::AssocSystemLevelLeftover), false, c);
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("%s", tr(Str::AssocHklmLeftoverDetail));
             }
-            ImGui::EndMenu();
-        }
-        ImGui::EndMenuBar();
-    }
-
-    // ---- keyboard shortcuts ---------------------------------------------------
-    // ←/→ = previous/next sibling .pxb (wraps, follows the search filter);
-    // Esc = close the current window (About first, else the app window).
-    // Skipped while a text field owns the keyboard (search box) or a
-    // menu/popup is open (ImGui closes those on Esc / uses arrows for nav).
-    const ImGuiIO& kio = ImGui::GetIO();
-    if (!kio.WantTextInput && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) {
-        if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
-            if (app.show_about) {
-                app.show_about = false;
-            } else {
+#else
+            studio_menu_status(tr(Str::AssocWinOnly), false, c);
+#endif
+            studio_menu_sep(c);
+            if (studio_menu_item(tr(Str::MenuQuit), false, false, c)) {
                 SDL_Event q;
                 q.type = SDL_EVENT_QUIT;
                 SDL_PushEvent(&q);
             }
+            end_studio_menu();
+        }
+        if (begin_studio_menu(tr(Str::MenuView), 176.0f * s, s)) {
+            if (studio_menu_item(tr(Str::MenuMinimap), app.show_minimap, true, c))
+                app.show_minimap = !app.show_minimap;
+            if (studio_menu_item(tr(Str::MenuFileList), app.show_list_panel, true, c))
+                app.show_list_panel = !app.show_list_panel;
+            if (studio_menu_item(tr(Str::MenuInfoLayers), app.show_info_panel, true, c))
+                app.show_info_panel = !app.show_info_panel;
+            if (app.has_document()) {
+                studio_menu_sep(c);
+                if (studio_menu_item(tr(Str::MenuMode2D), app.view_mode == ViewMode::Mode2D, true, c))
+                    app.set_view_mode(ViewMode::Mode2D);
+                if (studio_menu_item(tr(Str::MenuMode25D), app.view_mode == ViewMode::Mode25D, true, c))
+                    app.set_view_mode(ViewMode::Mode25D);
+                if (studio_menu_item(tr(Str::MenuMode3D), app.view_mode == ViewMode::Mode3D, true, c))
+                    app.set_view_mode(ViewMode::Mode3D);
+            }
+            end_studio_menu();
+        }
+        if (begin_studio_menu(tr(Str::MenuTheme), 156.0f * s, s)) {
+            const struct { Str label; ThemeMode mode; } items[] = {
+                { Str::ThemeSystem, ThemeMode::System },
+                { Str::ThemeDark,   ThemeMode::Dark },
+                { Str::ThemeLight,  ThemeMode::Light },
+            };
+            for (const auto& it : items) {
+                if (studio_menu_item(tr(it.label), app.theme_mode == it.mode, true, c))
+                    app.theme_mode = it.mode;
+            }
+            end_studio_menu();
+        }
+        if (begin_studio_menu(tr(Str::MenuLang), 150.0f * s, s)) {
+            const bool zh = (current_lang() == Lang::zh);
+            if (studio_menu_item(tr(Str::LangZh), zh, true, c)) set_lang(Lang::zh);
+            if (studio_menu_item(tr(Str::LangEn), !zh, true, c)) set_lang(Lang::en);
+            end_studio_menu();
+        }
+        if (begin_studio_menu(tr(Str::MenuHelp), 150.0f * s, s)) {
+            if (studio_menu_item(tr(Str::MenuAbout), false, false, c)) {
+#ifdef _WIN32
+                show_about_dialog(renderer.window_handle());
+#else
+                app.show_about = true;
+#endif
+            }
+            end_studio_menu();
+        }
+
+        // Right-aligned quick panel toggles in the menu bar.
+        // Use GetFrameHeight() (menu bar height), NOT GetWindowHeight() (full root height).
+        const float tbw = 26.0f * s, tbh = 22.0f * s, tbgap = 4.0f * s;
+        const float bar_h = ImGui::GetFrameHeight();
+        const float right_group = tbw * 3.0f + tbgap * 2.0f + 10.0f * s;
+        const float tx = ImGui::GetWindowWidth() - right_group;
+        const float ty = (bar_h - tbh) * 0.5f;
+        if (tx > ImGui::GetCursorPosX() + 16.0f * s) {
+            ImGui::SetCursorPos(ImVec2(tx, ty));
+            if (icon_toggle_button("##tb_list", app.show_list_panel, c, tbw, tbh, 0,
+                                   tr(Str::MenuFileList)))
+                app.show_list_panel = !app.show_list_panel;
+            ImGui::SetCursorPos(ImVec2(tx + tbw + tbgap, ty));
+            if (icon_toggle_button("##tb_info", app.show_info_panel, c, tbw, tbh, 1,
+                                   tr(Str::MenuInfoLayers)))
+                app.show_info_panel = !app.show_info_panel;
+            ImGui::SetCursorPos(ImVec2(tx + (tbw + tbgap) * 2.0f, ty));
+            if (icon_toggle_button("##tb_map", app.show_minimap, c, tbw, tbh, 2,
+                                   tr(Str::MenuMinimap)))
+                app.show_minimap = !app.show_minimap;
+        }
+        ImGui::EndMenuBar();
+    }
+    ImGui::PopStyleColor(3);
+    ImGui::PopStyleVar(3);
+
+    // 1px hairline under menu bar.
+    {
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        const float w = ImGui::GetContentRegionAvail().x;
+        ImGui::GetWindowDrawList()->AddLine(p, ImVec2(p.x + w, p.y), c.divider, 1.0f);
+        ImGui::Dummy(ImVec2(w, 1.0f));
+    }
+
+    const ImGuiIO& kio = ImGui::GetIO();
+    if (!kio.WantTextInput && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) {
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+            if (app.show_about) app.show_about = false;
+            else { SDL_Event q; q.type = SDL_EVENT_QUIT; SDL_PushEvent(&q); }
         }
         if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow, true))  navigate_siblings(app, -1);
         if (ImGui::IsKeyPressed(ImGuiKey_RightArrow, true)) navigate_siblings(app, +1);
+        if (app.has_document()) {
+            if (ImGui::IsKeyPressed(ImGuiKey_F1, false)) app.set_view_mode(ViewMode::Mode2D);
+            if (ImGui::IsKeyPressed(ImGuiKey_F2, false)) app.set_view_mode(ViewMode::Mode25D);
+            if (ImGui::IsKeyPressed(ImGuiKey_F3, false)) app.set_view_mode(ViewMode::Mode3D);
+        }
+        if (app.uses_spatial_viewport()) {
+            const VoxelScene* vs = app.active_voxel_scene();
+            if (ImGui::IsKeyPressed(ImGuiKey_R, false)) app.reset_voxel_camera(true);
+            if (vs) {
+                if (app.view_mode != ViewMode::Mode2D && ImGui::IsKeyPressed(ImGuiKey_1, false))
+                    voxel_camera_set_preset(*vs, app.voxel_cam, VoxelViewPreset::Iso);
+                if (ImGui::IsKeyPressed(ImGuiKey_2, false))
+                    voxel_camera_set_preset(*vs, app.voxel_cam, VoxelViewPreset::Front);
+                if (ImGui::IsKeyPressed(ImGuiKey_3, false))
+                    voxel_camera_set_preset(*vs, app.voxel_cam, VoxelViewPreset::Back);
+                if (ImGui::IsKeyPressed(ImGuiKey_4, false))
+                    voxel_camera_set_preset(*vs, app.voxel_cam, VoxelViewPreset::Left);
+                if (ImGui::IsKeyPressed(ImGuiKey_5, false))
+                    voxel_camera_set_preset(*vs, app.voxel_cam, VoxelViewPreset::Right);
+                if (ImGui::IsKeyPressed(ImGuiKey_6, false))
+                    voxel_camera_set_preset(*vs, app.voxel_cam, VoxelViewPreset::Top);
+            }
+            if (app.frame_count() > 1 && ImGui::IsKeyPressed(ImGuiKey_Space, false)) {
+                app.playing = !app.playing;
+                app.play_accum = 0.0;
+            }
+        }
     }
 
-    // --- layout sizing --------------------------------------------------------
-    // Geometry constants live at file scope (kListWidth / kInfoWidth /
-    // kFramesHeight / kPanelGap / kStatusHeight) so they are tuned in one place.
+    const bool show_frames = app.frame_count() > 1;
+    const bool single_fs   = (app.frame_count() <= 1) && (app.doc.layers.size() <= 1);
+    const bool show_layers = !app.doc.layers.empty() && !single_fs;
 
-    // Conditional visibility (per requirements):
-    //  - frame strip only when the document is multi-frame;
-    //  - layer panel hidden when (single frame AND single layer), and also when
-    //    the file carries no layer metadata at all.
-    const bool multi        = app.frame_count() > 1;
-    const bool single_fs    = (app.frame_count() <= 1) && (app.doc.layers.size() <= 1);
-    const bool show_frames  = multi;
-    const bool show_layers  = !app.doc.layers.empty() && !single_fs;
+    const float frames_h = kFramesHeight * s;
+    const float status_h = kStatusHeight * s;
+    const float splitter_w = 5.0f * s;
+    const float min_panel_w = 140.0f * s;
+    const float min_preview_w = 120.0f * s;
+    const int n_split = (app.show_list_panel ? 1 : 0) + (app.show_info_panel ? 1 : 0);
 
-    // All hand-set geometry is authored at 100% DPI (constants above); scale
-    // it here so panel widths/heights keep their designed proportions on a
-    // 150%/175% display. The scaled values are what the layout below uses.
-    const float s          = ui_scale();
-    const float frames_h   = kFramesHeight * s;
-    const float panel_gap  = kPanelGap * s;
-    const float status_h   = kStatusHeight * s;
-
-    // --- side panels: View-menu switches + draggable widths --------------------
-    // Widths live in App (user-adjusted via the splitters below, preview
-    // pixels). <=0 = first use → the kListWidth/kInfoWidth defaults. Every
-    // frame both are clamped so the preview and the OTHER panel always keep
-    // their minimum width.
-    const float splitter_w    = 6.0f * s;
-    const float min_panel_w   = 100.0f * s;
-    const float min_preview_w = 80.0f * s;
-    const int   n_split =
-        (app.show_list_panel ? 1 : 0) + (app.show_info_panel ? 1 : 0);
     if (app.list_panel_width <= 0.0f) app.list_panel_width = kListWidth * s;
     if (app.info_panel_width <= 0.0f) app.info_panel_width = kInfoWidth * s;
     const float main_w = ImGui::GetContentRegionAvail().x;
     auto clamp_panel_w = [&](float w, bool other_visible) {
-        const float mx = main_w - min_preview_w - splitter_w * (float)n_split
-                       - (other_visible ? min_panel_w : 0.0f);
+        const float mx = main_w - min_preview_w - splitter_w * (float)n_split -
+                         (other_visible ? min_panel_w : 0.0f);
         return std::clamp(w, min_panel_w, std::max(min_panel_w, mx));
     };
-
     const float list_w = app.show_list_panel
         ? clamp_panel_w(app.list_panel_width, app.show_info_panel) : 0.0f;
     const float info_w = app.show_info_panel
         ? clamp_panel_w(app.info_panel_width, app.show_list_panel) : 0.0f;
     if (app.show_list_panel) app.list_panel_width = list_w;
     if (app.show_info_panel) app.info_panel_width = info_w;
+    const float preview_w = std::max(
+        min_preview_w, main_w - (app.show_list_panel ? list_w + splitter_w : 0.0f)
+                              - (app.show_info_panel ? info_w + splitter_w : 0.0f));
+    const float reserve_below = (show_frames ? frames_h : 0.0f) + status_h;
 
-    float preview_w = main_w
-                    - (app.show_list_panel ? list_w + splitter_w : 0.0f)
-                    - (app.show_info_panel ? info_w + splitter_w : 0.0f);
-    if (preview_w < min_preview_w) preview_w = min_preview_w;
-
-    // Reserve space below the main row for the (optional) frames panel and the
-    // always-visible status bar, so the main row fills the remaining height.
-    const float reserve_below =
-        (show_frames ? (frames_h + panel_gap) : 0.0f) + panel_gap + status_h;
-
-    // Main row: [ pxb文件 | pxb预览 | pxb信息(+图层) ]
-    // Side panels are optional (View menu); drag the splitters between them
-    // to resize. The splitters replace the old fixed panel_gap.
-    ImGui::BeginChild("main", ImVec2(0, -reserve_below),
-                      false, ImGuiWindowFlags_NoScrollbar);
+    ImGui::BeginChild("main", ImVec2(0, -reserve_below), false, ImGuiWindowFlags_NoScrollbar);
     const float row_h = ImGui::GetContentRegionAvail().y;
 
-    // Left: sibling .pxb list with thumbnails (wheel scrolls, no scrollbar).
+    // ---- Left sidebar: file list --------------------------------------------
     if (app.show_list_panel) {
-    ImGui::BeginChild("list", ImVec2(list_w, row_h), true,
-                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-    // Search box replaces the static "文件列表" title. Empty = show all
-    // siblings (the original behavior); typing filters by filename.
-    ImGui::SetNextItemWidth(-1.0f);
-    ImGui::InputTextWithHint("##list_search", tr(Str::SearchPlaceholder),
-                             app.sibling_filter, sizeof(app.sibling_filter));
-    ImGui::Separator();
-    // Wheel scrolls the list vertically; we disable ImGui's default wheel
-    // scroll (NoScrollWithMouse) so only this handler drives it.
-    if (ImGui::IsWindowHovered() && !ImGui::IsAnyItemActive()) {
-        float w = ImGui::GetIO().MouseWheel;
-        if (w != 0.0f) {
-            ImGui::SetScrollY(ImGui::GetScrollY() - w * 48.0f * s);
-        }
-    }
-    {
-        const auto& sibs = app.sibling_pxb();
-        // Filtered index list (shared with the ←/→ keyboard navigation).
-        const std::vector<size_t>& filtered = filtered_siblings(app);
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::ColorConvertU32ToFloat4(c.panel_bg));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f * s, 10.0f * s));
+        ImGui::BeginChild("list", ImVec2(list_w, row_h), ImGuiChildFlags_AlwaysUseWindowPadding,
+                          ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
 
+        // Search box with vector magnifying glass and clear button.
+        {
+            const float box_h = 30.0f * s;
+            const float box_w = ImGui::GetContentRegionAvail().x;
+            const ImVec2 b0 = ImGui::GetCursorScreenPos();
+            const ImVec2 b1(b0.x + box_w, b0.y + box_h);
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            dl->AddRectFilled(b0, b1,
+                              ImGui::GetColorU32(ImGuiCol_FrameBg), 6.0f * s);
+            dl->AddRect(b0, b1, c.divider, 6.0f * s, 0, 1.0f);
+
+            const ImVec2 ic(b0.x + 13.0f * s, b0.y + box_h * 0.5f - 1.0f * s);
+            dl->AddCircle(ic, 4.2f * s, c.text_muted, 16, std::max(1.2f, 1.3f * s));
+            dl->AddLine(ImVec2(ic.x + 3.0f * s, ic.y + 3.0f * s),
+                        ImVec2(ic.x + 6.2f * s, ic.y + 6.2f * s), c.text_muted,
+                        std::max(1.2f, 1.3f * s));
+
+            const bool has_q = (app.sibling_filter[0] != '\0');
+            const float left_pad = 24.0f * s;
+            const float right_pad = has_q ? 24.0f * s : 6.0f * s;
+            ImGui::SetCursorScreenPos(ImVec2(b0.x + left_pad,
+                                             b0.y + (box_h - ImGui::GetFrameHeight()) * 0.5f));
+            ImGui::SetNextItemWidth(std::max(20.0f, box_w - left_pad - right_pad));
+            ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0, 0, 0, 0));
+            ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0, 0, 0, 0));
+            ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0, 0, 0, 0));
+            ImGui::InputTextWithHint("##list_search", tr(Str::SearchPlaceholder),
+                                     app.sibling_filter, sizeof(app.sibling_filter));
+            ImGui::PopStyleColor(3);
+
+            if (has_q) {
+                ImGui::SetCursorScreenPos(ImVec2(b1.x - 22.0f * s, b0.y + (box_h - 18.0f * s) * 0.5f));
+                if (ImGui::InvisibleButton("##clear_q", ImVec2(18.0f * s, 18.0f * s)))
+                    app.sibling_filter[0] = '\0';
+                const bool hov = ImGui::IsItemHovered();
+                if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                const ImVec2 cc(b1.x - 13.0f * s, b0.y + box_h * 0.5f);
+                const float r = 3.5f * s;
+                const ImU32 xc = hov ? c.text_primary : c.text_muted;
+                dl->AddLine(ImVec2(cc.x - r, cc.y - r), ImVec2(cc.x + r, cc.y + r), xc, 1.4f * s);
+                dl->AddLine(ImVec2(cc.x + r, cc.y - r), ImVec2(cc.x - r, cc.y + r), xc, 1.4f * s);
+            }
+            ImGui::SetCursorScreenPos(ImVec2(b0.x, b1.y + 10.0f * s));
+        }
+
+        // Inner scroll region for sibling rows.
+        ImGui::BeginChild("list_rows", ImVec2(0, 0), false,
+                          ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+        if (ImGui::IsWindowHovered() && !ImGui::IsAnyItemActive()) {
+            if (float w = ImGui::GetIO().MouseWheel; w != 0.0f)
+                ImGui::SetScrollY(ImGui::GetScrollY() - w * 56.0f * s);
+        }
+
+        const auto& sibs = app.sibling_pxb();
+        const auto& filtered = filtered_siblings(app);
         if (filtered.empty()) {
-            ImGui::TextDisabled("%s", tr(Str::ListEmpty));
+            ImGui::TextColored(c.text_muted_vec, "%s", tr(Str::ListEmpty));
         } else {
             const float thumb = 44.0f * s;
-            // Placeholder rect fill must read against the panel in either
-            // theme (dark value is the original look).
-            const ImVec4 ph_col = is_dark_theme(app.theme_mode)
-                                      ? ImVec4(0.22f, 0.22f, 0.25f, 1.0f)
-                                      : ImVec4(0.87f, 0.87f, 0.90f, 1.0f);
-            // --- row geometry (fixed height for the clipper) -----------------
-            // Each row: a square thumbnail box on the left (art fitted inside
-            // at max-w/max-h, centered — never stretched), then the title
-            // block — always two text lines tall (name clamped with "…") —
-            // and below it one smaller metadata line (size · mtime).
-            const float line_h   = ImGui::GetTextLineHeight();
-            const float font_sz  = ImGui::GetFontSize();
-            const float meta_fs  = font_sz * 0.78f;   // smaller meta font
-            const float meta_h   = meta_fs / font_sz * line_h;
-            const float row_gap  = 3.0f * s;
-            const float row_h    = 2.0f * line_h + row_gap + meta_h;
-            const float thumb_gap = 6.0f * s;         // thumbnail <-> text gap
-            const float thumb_oy = std::max(0.0f, (row_h - thumb) * 0.5f);
-            // Only lay out the rows actually visible in the viewport, so a
-            // directory with thousands of .pxb files costs the same per frame as a
-            // handful (this is the P1 fix from the memory review: no full-list
-            // traversal / per-item work every frame).
+            const float pad_x = 6.0f * s, pad_y = 6.0f * s;
+            const float thumb_gap = 10.0f * s;
+            const float row_gap = 4.0f * s;
+            const float card_h = thumb + pad_y * 2.0f;
+            const float item_h = card_h + row_gap;
+            const float line_h = ImGui::GetTextLineHeight();
+            const float meta_fs = ImGui::GetFontSize() * 0.78f;
+            const float meta_h = meta_fs;
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+
+            static uint64_t s_rows_ver = UINT64_MAX;
+            static std::vector<RowCache> s_rows;
+            if (s_rows_ver != app.siblings_version()) {
+                s_rows_ver = app.siblings_version();
+                s_rows.assign(sibs.size(), {});
+            } else if (s_rows.size() != sibs.size()) {
+                s_rows.resize(sibs.size());
+            }
+
+            const std::string cur_name = path_filename(app.current_path);
+            int last_end = 0;
             ImGuiListClipper clipper;
-            clipper.Begin((int)filtered.size(), row_h);
+            clipper.Begin((int)filtered.size(), item_h);
             while (clipper.Step()) {
+                last_end = std::max(last_end, clipper.DisplayEnd);
                 for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
                     size_t i = filtered[row];
                     const std::string& p = sibs[i];
-                    const std::string name = path_filename(p);
-                    const bool cur = (p == app.current_path);
+                    // Compare by filename so '\\' vs '/' launch paths match.
+                    const bool cur = !cur_name.empty() && path_filename(p) == cur_name;
+                    RowCache& rc = s_rows[i];
 
-                    // Thumbnail: the currently-open document uses its own decoded
-                    // thumbnail; everything else comes from the (lazy, hash-keyed)
-                    // MetaCache. A cache miss triggers a PARTIAL decompress that
-                    // decodes only the embedded thumbnail — never the animation
-                    // frames. Once uploaded to the GPU we drop the CPU pixels to
-                    // keep RAM bounded.
                     int tex_key = -1;
                     const RgbaImage* ti = nullptr;
                     std::shared_ptr<CachedMeta> cm;
                     if (cur && !app.doc.thumbnail.empty()) {
                         ti = &app.doc.thumbnail;
-                        tex_key = App::kDocThumbTexKey;  // matches the preview fallback key
+                        tex_key = App::kDocThumbTexKey;
                     } else {
                         cm = app.sibling_meta(p);
-                        if (cm) {
-                            ti = &cm->thumb;
-                            tex_key = cm->gl_tex_key;
-                        }
+                        if (cm) { ti = &cm->thumb; tex_key = cm->gl_tex_key; }
                     }
-                    void* tex = (ti && !ti->empty())
-                                    ? renderer.texture_for(*ti, tex_key)
-                                    : nullptr;
-                    if (tex && cm && !cm->thumb.pixels.empty())
-                        cm->thumb.pixels.clear();   // GPU now owns the pixels
+                    void* tex = (ti && !ti->empty()) ? renderer.texture_for(*ti, tex_key) : nullptr;
+                    if (tex && cm && !cm->thumb.pixels.empty()) cm->thumb.pixels.clear();
 
-                    const ImVec2 row_pos = ImGui::GetCursorPos();
-                    const float row_w = ImGui::GetContentRegionAvail().x;
-                    const float text_x = thumb + thumb_gap;
-                    const float text_w = row_w - text_x - 2.0f * s;
-
-                    // --- thumbnail (left): SQUARE box, art fitted + centered ---
-                    // The fitted rect keeps the source aspect (max 100% of the
-                    // box in both axes); the InvisibleButton over it owns the
-                    // click, and the non-square sources (doc thumbnail) are
-                    // never stretched.
-                    ImGui::SetCursorPos(ImVec2(row_pos.x, row_pos.y + thumb_oy));
-                    if (tex) {
-                        const float k = std::min(thumb / (float)ti->width,
-                                                 thumb / (float)ti->height);
-                        const ImVec2 isz((float)ti->width * k, (float)ti->height * k);
-                        ImGui::SetCursorPos(ImVec2(row_pos.x + (thumb - isz.x) * 0.5f,
-                                                   row_pos.y + thumb_oy + (thumb - isz.y) * 0.5f));
-                        ImGui::Image(tex, isz);
-                        ImGui::SetCursorPos(ImVec2(row_pos.x, row_pos.y + thumb_oy));
-                        if (ImGui::InvisibleButton(("##thumb_" + std::to_string(i)).c_str(),
-                                                   ImVec2(thumb, thumb))) {
-                            if (p != app.current_path) app.load_file(p);
-                        }
-                    } else {
-                        ImGui::PushStyleColor(ImGuiCol_Button, ph_col);
-                        if (ImGui::Button(("##ph_" + std::to_string(i)).c_str(),
-                                          ImVec2(thumb, thumb))) {
-                            if (p != app.current_path) app.load_file(p);
-                        }
-                        ImGui::PopStyleColor();
-                    }
-
-                    // --- title + metadata block (right) ------------------------
-                    // One InvisibleButton owns hover/click for the whole block;
-                    // the current-file/hover highlight is drawn behind the text.
-                    ImGui::SetCursorPos(ImVec2(row_pos.x + text_x, row_pos.y));
-                    ImGui::InvisibleButton(("##row_" + std::to_string(i)).c_str(),
-                                           ImVec2(text_w, row_h));
-                    if (ImGui::IsItemHovered()) {
+                    const ImVec2 rpos = ImGui::GetCursorPos();
+                    const float card_w = ImGui::GetContentRegionAvail().x;
+                    ImGui::PushID((int)i);
+                    const bool clicked = ImGui::InvisibleButton("##row", ImVec2(card_w, card_h));
+                    const bool hov = ImGui::IsItemHovered();
+                    if (hov) {
                         ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
                         ImGui::SetTooltip("%s", p.c_str());
                     }
-                    if (ImGui::IsItemClicked(0) && p != app.current_path)
-                        app.load_file(p);
-                    if (cur || ImGui::IsItemHovered() || ImGui::IsItemActive()) {
-                        const ImVec2 r0 = ImGui::GetItemRectMin();
-                        const ImVec2 r1 = ImGui::GetItemRectMax();
-                        const ImU32 col = ImGui::GetColorU32(
-                            cur ? ImGuiCol_Header
-                                : ImGui::IsItemActive() ? ImGuiCol_HeaderActive
-                                                        : ImGuiCol_HeaderHovered);
-                        ImGui::GetWindowDrawList()->AddRectFilled(r0, r1, col);
+                    if (clicked && !cur) app.load_file(p);
+                    const ImVec2 mn = ImGui::GetItemRectMin(), mx = ImGui::GetItemRectMax();
+                    ImGui::PopID();
+
+                    if (cur) {
+                        dl->AddRectFilled(mn, mx, c.accent_tint, 7.0f * s);
+                        dl->AddRect(mn, mx, c.accent, 7.0f * s, 0, 1.0f);
+                    } else if (hov) {
+                        dl->AddRectFilled(mn, mx, c.card_hover, 7.0f * s);
                     }
 
-                    // Filename: at most two wrapped lines, "…" when clamped.
-                    // The block reserves two lines even for short names so the
-                    // metadata line below stays at a fixed height.
-                    const std::string disp_name =
-                        clamp_wrapped(name, text_w, line_h, 2);
-                    ImGui::SetCursorPos(ImVec2(row_pos.x + text_x, row_pos.y + 1.0f * s));
-                    ImGui::PushTextWrapPos(row_pos.x + text_x + text_w);
-                    ImGui::TextWrapped("%s", disp_name.c_str());
+                    // 44x44 thumbnail over checkerboard with crisp frame.
+                    const ImVec2 tp0(mn.x + pad_x, mn.y + pad_y);
+                    const ImVec2 tp1(tp0.x + thumb, tp0.y + thumb);
+                    draw_checker(dl, renderer, dark, tp0, tp1, 5.0f * s);
+                    if (tex) {
+                        const float k = std::min(thumb / (float)ti->width, thumb / (float)ti->height);
+                        const ImVec2 isz((float)ti->width * k, (float)ti->height * k);
+                        const ImVec2 ip0(tp0.x + (thumb - isz.x) * 0.5f,
+                                         tp0.y + (thumb - isz.y) * 0.5f);
+                        dl->AddImage(tex, ip0, ImVec2(ip0.x + isz.x, ip0.y + isz.y));
+                    }
+                    dl->AddRect(tp0, tp1, c.img_frame, 0.0f, 0, 1.0f);
+
+                    const float tx = rpos.x + pad_x + thumb + thumb_gap;
+                    const float text_w = std::max(20.0f, card_w - (pad_x * 2.0f + thumb + thumb_gap));
+                    if (rc.disp_name.empty() || fabsf(rc.name_w - text_w) > 0.5f ||
+                        fabsf(rc.name_lh - line_h) > 0.5f) {
+                        rc.disp_name = clamp_wrapped(path_filename(p), text_w, line_h, 2);
+                        rc.name_w = text_w;
+                        rc.name_lh = line_h;
+                    }
+                    const ImVec2 name_sz = ImGui::CalcTextSize(rc.disp_name.c_str(), nullptr, false, text_w);
+                    const float block_h = name_sz.y + 3.0f * s + meta_h;
+                    const float ty = rpos.y + std::max(pad_y, (card_h - block_h) * 0.5f);
+                    ImGui::SetCursorPos(ImVec2(tx, ty));
+                    ImGui::PushTextWrapPos(tx + text_w);
+                    ImGui::TextColored(c.text_primary_vec, "%s", rc.disp_name.c_str());
                     ImGui::PopTextWrapPos();
 
-                    // Metadata line: "size | YYYY-MM-DD HH:mm" in a smaller font.
+                    // Reuse CachedMeta's size/mtime when available to avoid per-frame OS stat.
                     uint64_t fsize = 0;
                     int64_t fmtime_ns = 0;
-                    std::string meta;
-                    if (file_stat(p, &fmtime_ns, &fsize))
-                        meta = format_bytes(fsize) + " | " +
-                               format_mtime(fmtime_ns / 1000000000);
-                    if (!meta.empty()) {
-                        ImGui::SetCursorPos(ImVec2(row_pos.x + text_x,
-                                                   row_pos.y + 1.0f * s +
-                                                       2.0f * line_h + row_gap));
-                        ImGui::GetWindowDrawList()->AddText(
-                            ImGui::GetFont(), meta_fs, ImGui::GetCursorScreenPos(),
-                            ImGui::GetColorU32(ImGuiCol_TextDisabled), meta.c_str());
+                    bool have_stat = false;
+                    if (cm && (cm->file_size > 0 || cm->mtime_ns != 0)) {
+                        fsize = cm->file_size;
+                        fmtime_ns = cm->mtime_ns;
+                        have_stat = true;
+                    } else if (rc.has_meta) {
+                        fsize = rc.size;
+                        fmtime_ns = rc.mtime_ns;
+                        have_stat = true;
+                    } else {
+                        have_stat = file_stat(p, &fmtime_ns, &fsize);
+                    }
+                    if (have_stat && (!rc.has_meta || rc.size != fsize || rc.mtime_ns != fmtime_ns)) {
+                        rc.size = fsize;
+                        rc.mtime_ns = fmtime_ns;
+                        rc.meta_str = format_bytes(fsize) + " | " +
+                                      format_mtime(fmtime_ns / 1000000000);
+                        rc.has_meta = true;
+                    }
+                    if (rc.has_meta) {
+                        dl->AddText(ImGui::GetFont(), meta_fs,
+                                    ImVec2(tp1.x + thumb_gap,
+                                           mn.y + std::max(pad_y, (card_h - block_h) * 0.5f) +
+                                               name_sz.y + 3.0f * s),
+                                    c.text_muted, rc.meta_str.c_str());
                     }
 
-                    // Fixed row height for the clipper's position math.
-                    ImGui::SetCursorPos(ImVec2(row_pos.x, row_pos.y + row_h));
+                    ImGui::SetCursorPos(ImVec2(rpos.x, rpos.y + item_h));
                 }
             }
             clipper.End();
+
+            // Warm up to 4 rows ahead for smoother scrolling without decoding the whole folder.
+            const size_t look_start = (size_t)std::max(0, last_end);
+            const size_t look_end = std::min(filtered.size(), look_start + 4);
+            for (size_t k = look_start; k < look_end; ++k)
+                app.sibling_meta(sibs[filtered[k]]);
         }
+        ImGui::EndChild();   // list_rows
+        ImGui::EndChild();   // list
+        ImGui::PopStyleVar();
+        ImGui::PopStyleColor();
+
+        if (float dx = panel_splitter("##split_list", row_h, c); dx != 0.0f)
+            app.list_panel_width = clamp_panel_w(app.list_panel_width + dx, app.show_info_panel);
     }
-    ImGui::EndChild();  // list
 
-    // Drag to resize the left list (only when it is followed by more panels —
-    // the preview is always present, so it always is).
-    const float dl_list = panel_splitter("##split_list", row_h);
-    if (dl_list != 0.0f)
-        app.list_panel_width = clamp_panel_w(app.list_panel_width + dl_list,
-                                             app.show_info_panel);
-    } // show_list_panel
-
-    // Center: preview (no scrollbar; wheel = zoom).
-    // Heights are passed explicitly (row_h, not 0/auto): a 0-height child
-    // after a SameLine following a full-height InvisibleButton resolves to
-    // zero remaining space in ImGui 1.91, which blanked the whole row.
-    ImGui::BeginChild("preview", ImVec2(preview_w, row_h), true,
+    // ---- Center: edge-to-edge canvas ----------------------------------------
+    // Explicit row_h: a 0-height child after SameLine + full-height button collapses in ImGui 1.91.
+    ImGui::BeginChild("preview", ImVec2(preview_w, row_h), false,
                       ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-    // No panel title / separator: the preview area is the canvas — everything
-    // from the top edge belongs to the image.
-    draw_image_view(app, renderer);
-    ImGui::EndChild();  // preview
-
-    // Right: pxb信息 (full height, may stack 图层 below when shown).
-    if (app.show_info_panel) {
-    const float dl_info = panel_splitter("##split_info", row_h);
-    if (dl_info != 0.0f)
-        app.info_panel_width = clamp_panel_w(app.info_panel_width - dl_info,
-                                             app.show_list_panel);
-    ImGui::BeginChild("info_col", ImVec2(info_w, row_h), false);
-    {
-        const float col_h = ImGui::GetContentRegionAvail().y;
-        // Layer panel needs enough room for title + checkbox(es) + note;
-        // keep a generous height so the info panel still shows all metadata.
-        const float layer_h = show_layers ? 126.0f * s : 0.0f;
-        float info_h = col_h - layer_h;
-        if (info_h < 120.0f * s) info_h = 120.0f * s;
-
-        if (show_layers) {
-            ImGui::BeginChild("info", ImVec2(0, info_h), true, ImGuiWindowFlags_NoScrollbar);
-            ImGui::TextUnformatted(tr(Str::PanelInfo));
-            ImGui::Separator();
-            draw_metadata_panel(app);
-            ImGui::EndChild();
-            ImGui::BeginChild("layers", ImVec2(0, 0), true, ImGuiWindowFlags_NoScrollbar);
-            ImGui::TextUnformatted(tr(Str::PanelLayers));
-            ImGui::Separator();
-            draw_layer_panel(app);
-            ImGui::EndChild();
-        } else {
-            ImGui::BeginChild("info", ImVec2(0, 0), true, ImGuiWindowFlags_NoScrollbar);
-            ImGui::TextUnformatted(tr(Str::PanelInfo));
-            ImGui::Separator();
-            draw_metadata_panel(app);
-            ImGui::EndChild();
-        }
-    }
-    ImGui::EndChild();  // info_col
-    } // show_info_panel
-
-    ImGui::EndChild();  // main
-
-    // Bottom: 帧 panel — only when the document is multi-frame.
-    if (show_frames) {
-        ImGui::BeginChild("frames", ImVec2(0, frames_h), true, ImGuiWindowFlags_NoScrollbar);
-        ImGui::TextUnformatted(tr(Str::PanelFrames));
-        ImGui::SameLine();
-        ImGui::Dummy(ImVec2(12.0f * s, 0.0f));
-        ImGui::SameLine();
-        draw_playback(app);     // transport: play/pause/stop/seek + frame slider
-        ImGui::Separator();
-        draw_filmstrip(app, renderer);
-        ImGui::EndChild();
-    }
-
-    // Always-visible status bar: surfaces load/open results (success or error)
-    // that previously were only written to the log file, so the user knows
-    // why a file did or did not open.
-    ImGui::BeginChild("status", ImVec2(0, status_h), false, ImGuiWindowFlags_NoScrollbar);
-    {
-        const float y = (status_h - ImGui::GetTextLineHeight()) * 0.5f;
-        if (app.mem_working_mb > 0) {
-            char mem[64];
-            snprintf(mem, sizeof(mem), "WS %d MB | PV %d MB",
-                     app.mem_working_mb, app.mem_private_mb);
-            char cache[96];
-            snprintf(cache, sizeof(cache), tr(Str::StatusBarCacheFmt),
-                     app.meta_cache().size(), app.meta_cache().cap(),
-                     app.meta_cache().mem_bytes() / (1024 * 1024));
-            ImVec2 mem_sz = ImGui::CalcTextSize(mem);
-            ImVec2 cache_sz = ImGui::CalcTextSize(cache);
-            float gap = 12.0f;
-            float avail_x = ImGui::GetContentRegionAvail().x;
-            float right_x = std::max(0.0f, avail_x - mem_sz.x - gap - cache_sz.x - 8.0f);
-            float mem_x = right_x + cache_sz.x + gap;
-
-            // Cache stats + memory counters on the right.
-            ImGui::SetCursorPos(ImVec2(right_x, y));
-            ImGui::TextDisabled("%s", cache);
-            ImGui::SetCursorPos(ImVec2(mem_x, y));
-            ImGui::TextDisabled("%s", mem);
-
-            // Status message on the left, wrapped so it never overlaps.
-            ImGui::SetCursorPos(ImVec2(0, y));
-            ImGui::PushTextWrapPos(right_x - 4.0f);
-            if (!app.status_msg.empty())
-                ImGui::TextWrapped("%s", app.status_msg.c_str());
-            else
-                ImGui::TextDisabled("%s", tr(Str::StatusReady));
-            ImGui::PopTextWrapPos();
-        } else {
-            ImGui::SetCursorPosY(y);
-            if (!app.status_msg.empty())
-                ImGui::TextWrapped("%s", app.status_msg.c_str());
-            else
-                ImGui::TextDisabled("%s", tr(Str::StatusReady));
-        }
-    }
+    draw_image_view(app, renderer, dark, c);
     ImGui::EndChild();
 
-    ImGui::End();  // main_root
+    // ---- Right sidebar: info & layers ---------------------------------------
+    if (app.show_info_panel) {
+        if (float dx = panel_splitter("##split_info", row_h, c); dx != 0.0f)
+            app.info_panel_width = clamp_panel_w(app.info_panel_width - dx, app.show_list_panel);
 
-    // ---- About window --------------------------------------------------------
-    // A plain, non-modal window (NOT a popup): popups opened while the menu bar
-    // is closing are dropped by ImGui, which made the old "About" appear dead.
-    // Drawn AFTER main_root ends so it floats above the full-screen root.
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::ColorConvertU32ToFloat4(c.panel_bg));
+        ImGui::BeginChild("info_col", ImVec2(info_w, row_h), false, ImGuiWindowFlags_NoScrollbar);
+        const float col_h = ImGui::GetContentRegionAvail().y;
+        const float want_layer_h = (app.doc.layers.size() > 3)
+            ? std::min(196.0f * s, col_h * 0.42f)
+            : std::min(126.0f * s, col_h * 0.30f);
+        const float layer_h = show_layers ? want_layer_h : 0.0f;
+        const float info_h = show_layers ? std::max(120.0f * s, col_h - layer_h - 1.0f) : col_h;
+
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f * s, 10.0f * s));
+        ImGui::BeginChild("info", ImVec2(info_w, info_h), ImGuiChildFlags_AlwaysUseWindowPadding,
+                          ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+        if (ImGui::IsWindowHovered() && !ImGui::IsAnyItemActive()) {
+            if (float w = ImGui::GetIO().MouseWheel; w != 0.0f)
+                ImGui::SetScrollY(ImGui::GetScrollY() - w * 40.0f * s);
+        }
+        ImGui::TextColored(c.text_primary_vec, "%s", tr(Str::PanelInfo));
+        ImGui::Dummy(ImVec2(0.0f, 8.0f * s));
+        draw_metadata_panel(app, c);
+        ImGui::EndChild();
+        ImGui::PopStyleVar();
+
+        if (show_layers) {
+            const ImVec2 lp = ImGui::GetCursorScreenPos();
+            ImGui::GetWindowDrawList()->AddLine(lp, ImVec2(lp.x + info_w, lp.y), c.divider, 1.0f);
+            ImGui::Dummy(ImVec2(info_w, 1.0f));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f * s, 10.0f * s));
+            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f * s, 5.0f * s));
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4.0f * s, 3.0f * s));
+            ImGui::BeginChild("layers", ImVec2(info_w, 0.0f), ImGuiChildFlags_AlwaysUseWindowPadding,
+                              ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+            if (ImGui::IsWindowHovered() && !ImGui::IsAnyItemActive()) {
+                if (float w = ImGui::GetIO().MouseWheel; w != 0.0f)
+                    ImGui::SetScrollY(ImGui::GetScrollY() - w * 40.0f * s);
+            }
+            ImGui::TextColored(c.text_primary_vec, "%s", tr(Str::PanelLayers));
+            ImGui::Dummy(ImVec2(0.0f, 4.0f * s));
+            draw_layer_panel(app, c);
+            ImGui::EndChild();
+            ImGui::PopStyleVar(3);
+        }
+        ImGui::EndChild();   // info_col
+        ImGui::PopStyleColor();
+    }
+
+    ImGui::EndChild();   // main
+
+    // ---- Bottom dock: playback + filmstrip ----------------------------------
+    if (show_frames) {
+        const ImVec2 fp = ImGui::GetCursorScreenPos();
+        const float fw = ImGui::GetContentRegionAvail().x;
+        ImGui::GetWindowDrawList()->AddLine(fp, ImVec2(fp.x + fw, fp.y), c.divider, 1.0f);
+
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::ColorConvertU32ToFloat4(c.panel_bg));
+        ImGui::BeginChild("frames", ImVec2(0, frames_h), false, ImGuiWindowFlags_NoScrollbar);
+
+        ImGui::SetCursorPos(ImVec2(12.0f * s, 8.0f * s));
+        draw_playback(app, c);
+
+        ImGui::SetCursorPos(ImVec2(0.0f, 41.0f * s));
+        const ImVec2 sp = ImGui::GetCursorScreenPos();
+        ImGui::GetWindowDrawList()->AddLine(sp, ImVec2(sp.x + fw, sp.y), c.divider, 1.0f);
+
+        ImGui::SetCursorPos(ImVec2(12.0f * s, 49.0f * s));
+        ImGui::BeginChild("strip_wrap", ImVec2(fw - 24.0f * s, frames_h - 57.0f * s),
+                          false, ImGuiWindowFlags_NoScrollbar);
+        draw_filmstrip(app, renderer, dark, c);
+        ImGui::EndChild();
+
+        ImGui::EndChild();   // frames
+        ImGui::PopStyleColor();
+    }
+
+    // ---- Bottom status bar --------------------------------------------------
+    {
+        const ImVec2 sp = ImGui::GetCursorScreenPos();
+        const float sw = ImGui::GetContentRegionAvail().x;
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->AddRectFilled(sp, ImVec2(sp.x + sw, sp.y + status_h), c.bar_bg);
+        dl->AddLine(sp, ImVec2(sp.x + sw, sp.y), c.divider, 1.0f);
+
+        const float fs = ImGui::GetFontSize() * 0.84f;
+        const float ty = sp.y + (status_h - fs) * 0.5f;
+        float right_limit = sp.x + sw - 12.0f * s;
+        if (app.mem_working_mb > 0) {
+            char right_txt[160], cache_txt[96];
+            snprintf(cache_txt, sizeof(cache_txt), tr(Str::StatusBarCacheFmt),
+                     app.meta_cache().size(), app.meta_cache().cap(),
+                     app.meta_cache().mem_bytes() / (1024 * 1024));
+            snprintf(right_txt, sizeof(right_txt), "%s   |   WS %d MB | PV %d MB",
+                     cache_txt, app.mem_working_mb, app.mem_private_mb);
+            const ImVec2 rsz = ImGui::GetFont()->CalcTextSizeA(fs, FLT_MAX, 0.0f, right_txt);
+            const float rx = std::max(sp.x + 12.0f * s, sp.x + sw - rsz.x - 12.0f * s);
+            dl->AddText(ImGui::GetFont(), fs, ImVec2(rx, ty), c.text_muted, right_txt);
+            right_limit = rx - 16.0f * s;
+        }
+        const char* status_txt = app.status_msg.empty() ? tr(Str::StatusReady)
+                                                        : app.status_msg.c_str();
+        const ImU32 status_col = app.status_msg.empty() ? c.text_muted : c.text_primary;
+        dl->PushClipRect(ImVec2(sp.x + 12.0f * s, sp.y),
+                         ImVec2(std::max(sp.x + 12.0f * s, right_limit), sp.y + status_h), true);
+        dl->AddText(ImGui::GetFont(), fs, ImVec2(sp.x + 12.0f * s, ty), status_col, status_txt);
+        dl->PopClipRect();
+        ImGui::Dummy(ImVec2(sw, status_h));
+    }
+
+    ImGui::End();   // main_root
+    ImGui::PopStyleVar(2);
+
+#ifndef _WIN32
     if (app.show_about) {
-        ImGui::SetNextWindowSize(ImVec2(380.0f * ui_scale(), 0), ImGuiCond_Appearing);
+        const float sc = ui_scale();
+        ImGui::SetNextWindowSize(ImVec2(380.0f * sc, 0), ImGuiCond_Appearing);
         ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(),
                                 ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
         if (ImGui::Begin("about_window", &app.show_about,
-                         ImGuiWindowFlags_NoSavedSettings |
-                         ImGuiWindowFlags_NoResize |      // fixed size
-                         ImGuiWindowFlags_NoCollapse)) {  // no minimize/collapse
-            // Pixel World icon, downscaled to 128x128 once at startup.
+                         ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoResize |
+                         ImGuiWindowFlags_NoCollapse)) {
             const RgbaImage& ic = about_icon_image();
             if (!ic.empty()) {
-                void* tex = renderer.texture_for(ic, 0xC001);
-                ImGui::Image(tex, ImVec2(64.0f * ui_scale(), 64.0f * ui_scale()));
+                ImGui::Image(renderer.texture_for(ic, 0xC001), ImVec2(64.0f * sc, 64.0f * sc));
                 ImGui::SameLine();
             }
             ImGui::BeginGroup();
@@ -1542,38 +2232,32 @@ void render_ui(App& app, Renderer& renderer) {
             ImGui::EndGroup();
             ImGui::Spacing();
             ImGui::TextWrapped("%s: %s", tr(Str::AboutHomepage), kHomepage);
-            if (ImGui::Button(tr(Str::AboutOpenHomepage)))
-                SDL_OpenURL(kHomepage);
+            if (ImGui::Button(tr(Str::AboutOpenHomepage))) SDL_OpenURL(kHomepage);
             ImGui::Spacing();
             ImGui::TextWrapped("%s: %s", tr(Str::AboutCopyright), kAppCopyright);
             ImGui::TextWrapped("%s: %s", tr(Str::AboutAuthor), kAppAuthor);
             ImGui::TextWrapped("%s: %s", tr(Str::AboutLicense), tr(Str::LicenseValue));
             ImGui::Spacing();
-            if (ImGui::Button(tr(Str::AboutClose)))
-                app.show_about = false;
+            if (ImGui::Button(tr(Str::AboutClose))) app.show_about = false;
         }
         ImGui::End();
     }
+#endif
 }
 
-// ---- persisted view config ---------------------------------------------------
-// Convert the live App layout state back into DPI-independent logical units
-// and write it out. Called once at normal application exit (main.cpp). The
-// view_config_applied gate prevents clobbering the file before the UI has
-// ever run (e.g. the headless --register path never reaches here).
 void save_view_settings(const App& app) {
     if (!app.view_config_applied) return;
     const float s = ui_scale();
-    ViewConfig c;
-    c.show_list    = app.show_list_panel;
-    c.show_info    = app.show_info_panel;
-    c.show_minimap = app.show_minimap;
-    c.list_w = app.list_panel_width / s;
-    c.info_w = app.info_panel_width / s;
-    c.map_ox = app.minimap_off_x / s;
-    c.map_oy = app.minimap_off_y / s;
-    c.theme  = (int)app.theme_mode;
-    save_view_config(c);
+    ViewConfig cfg;
+    cfg.show_list    = app.show_list_panel;
+    cfg.show_info    = app.show_info_panel;
+    cfg.show_minimap = app.show_minimap;
+    cfg.list_w = app.list_panel_width / s;
+    cfg.info_w = app.info_panel_width / s;
+    cfg.map_ox = app.minimap_off_x / s;
+    cfg.map_oy = app.minimap_off_y / s;
+    cfg.theme  = (int)app.theme_mode;
+    save_view_config(cfg);
 }
 
 } // namespace pxb

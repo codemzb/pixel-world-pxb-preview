@@ -1,20 +1,16 @@
-// renderer.h
-//
-// Cross-platform rendering backend: SDL3 window + OpenGL3 + Dear ImGui.
-// A small dependency stack (SDL3 + ImGui + stb + miniz) keeps the binary
-// tiny and the build portable across Windows/Linux/macOS with one codebase -
-// no per-OS graphics backends required.
-//
+// renderer.h - SDL3 window + OpenGL 2.1 + Dear ImGui backend.
 #pragma once
 
 #include "pxb_format.h"
 #include "theme.h"
+#include "voxel_gl.h"
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <unordered_map>
 
 struct SDL_Window;
-struct SDL_GLContextState;   // SDL3: typedef struct SDL_GLContextState *SDL_GLContext;
+struct SDL_GLContextState;
 struct ImGuiContext;
 
 namespace pxb {
@@ -24,78 +20,65 @@ public:
     Renderer();
     ~Renderer();
 
-    // Create window + GL context + ImGui. Returns false on failure; on
-    // failure, `err` is filled with a human-readable cause (also suitable
-    // for a MessageBox). OpenGL target is 2.1 + GLSL 1.20 for max compat
-    // (VM, RDP, cloud desktop, headless GPU).
     bool init(int width, int height, const std::string& title, std::string& err);
     void shutdown();
 
-    // Begin a frame: pump SDL events. Returns false if the app should quit.
-    bool begin_frame();
-    void end_frame();           // render ImGui + swap
+    bool poll_events(int wait_ms, bool& had_events, bool& motion_only);
+    void begin_frame();
+    void end_frame();
 
-    // Called when a file is dragged & dropped onto the window (UTF-8 path).
-    // Set by the application (main.cpp wires it to App::load_file).
+    bool is_minimized() const;
+    bool want_text_input() const;
+    bool any_mouse_down() const;
+    bool any_item_active() const;
+
     std::function<void(const std::string&)> on_drop_file;
 
-    // Upload (cached by key) an RGBA image to a GL texture and return its
-    // ImGui texture id. Same key reuses the existing texture object (no
-    // re-upload). key<0 is a one-shot bucket (still tracked for cleanup).
+    // Upload (cached by key) RGBA image to a GL_NEAREST texture.
     void* texture_for(const RgbaImage& img, int key = -1);
-
-    // Upload an image and immediately discard its CPU-side pixels. Used to
-    // free RAM after the GPU copy is in place. If the key is already cached,
-    // the pixels are simply discarded.
+    // Lookup an already-uploaded texture by key without touching CPU pixels.
+    void* texture_by_key(int key) const;
+    // Replace pixel contents of an existing texture key in-place (glTexSubImage2D when size matches).
+    void* update_texture(const RgbaImage& img, int key);
+    // Persistent 2x2 GL_REPEAT checkerboard texture for transparent pixels.
+    void* checker_texture(bool dark);
     void upload_and_discard(RgbaImage& img, int key = -1);
-
-    // Upload every frame + thumbnail of a document, then discard the CPU
-    // pixel buffers. Call once right after load_file() succeeds.
     void upload_document(PxbDocument& doc);
-
-    // Release all cached GL textures (e.g. when a new document is loaded).
-    // Does NOT destroy the window/GL context.
-    void clear_textures();
-
-    // Delete a single cached GL texture by key (used when a cached sibling
-    // thumbnail is evicted). Safe to call with an unknown/invalid key.
     void drop_texture(int key);
 
-    // Delete only the DOCUMENT textures (keys >= 0 for frames, -999 for the
-    // document thumbnail), leaving sibling-thumbnail textures (negative keys
-    // below -999) intact. Called on document load so navigating files does not
-    // thrash the sibling-list thumbnails.
+    // Drop only document textures (keys >= kDocThumbTexKey), keeping sibling thumbnails.
     void clear_document_textures();
 
     void* window_handle() const { return (void*)window_; }
-    int width() const { return width_; }
-    int height() const { return height_; }
-    float dpi_scale() const { return dpi_scale_; }
+    bool apply_theme(ThemeMode mode);   // returns true if effective theme changed
 
-    // Apply the active UI theme: ImGui style colors + the GL clear color.
-    // Idempotent — no-op unless the effective theme changed. When `mode` is
-    // System the OS preference is re-checked (cached ~2 s), so an OS theme
-    // switch applies while the app is running. Only touches colors, never the
-    // DPI-scaled style metrics (ScaleAllSizes owns those).
-    void apply_theme(ThemeMode mode);
+    VoxelGlRenderer& voxel_gl() { return voxel_gl_; }
+    bool has_voxel_gl() const { return depth_bits_ > 0 && voxel_gl_.ready(); }
+    const float* clear_rgb() const { return clear_rgb_; }
 
 private:
+    struct TexEntry {
+        unsigned int id = 0;
+        int w = 0;
+        int h = 0;
+    };
+
+    void clear_textures();
+    void rebuild_fonts();
+    void sync_titlebar_theme(bool dark);
+
     SDL_Window* window_ = nullptr;
     SDL_GLContextState* gl_ = nullptr;
     ImGuiContext* imgui_ctx_ = nullptr;
-    // True once ImGui_ImplOpenGL3_Init() has resolved the backend's GL function
-    // pointers. rebuild_fonts() must not touch the GL3 backend before that —
-    // CreateFontsTexture calls the backend's (then still null) GL entries.
     bool gl3_backend_ready_ = false;
-    int width_ = 0, height_ = 0;
+    bool vsync_ok_ = true;
+    int depth_bits_ = 0;
+    uint64_t last_present_ms_ = 0;
     float dpi_scale_ = 1.0f;
-    ThemeMode applied_theme_ = ThemeMode::Dark;   // theme currently in the style + clear color
-    std::unordered_map<int, unsigned int> tex_cache_;   // key -> GL texture id
-
-    // Rebuild the ImGui font atlas at the current dpi_scale_. Uploads to GPU
-    // and discards the CPU buffer. Safe to call after the first init() and
-    // whenever the display scale changes (e.g. window moved to another monitor).
-    void rebuild_fonts();
+    float clear_rgb_[3] = {0.094f, 0.098f, 0.114f};
+    ThemeMode applied_theme_ = ThemeMode::Dark;
+    std::unordered_map<int, TexEntry> tex_cache_;
+    VoxelGlRenderer voxel_gl_;
 };
 
 } // namespace pxb

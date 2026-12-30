@@ -45,15 +45,9 @@ struct Value {
         auto it = obj.find(k);
         return it == obj.end() ? nullptr : it->second;
     }
-    ValuePtr operator[](size_t i) const {
-        if (type != Array || i >= arr.size()) return nullptr;
-        return arr[i];
-    }
     std::string as_string(const std::string& def = "") const { return type == String ? str : def; }
     double as_number(double def = 0) const { return type == Number ? num : def; }
     int as_int(int def = 0) const { return type == Number ? (int)num : def; }
-    bool as_bool(bool def = false) const { return type == Bool ? b : def; }
-    // convenience: get member as string
     std::string get(const std::string& k, const std::string& def = "") const {
         const auto& v = (*this)[k];
         return v ? v->as_string(def) : def;
@@ -147,6 +141,21 @@ private:
         return v;
     }
 
+    bool read_hex4(unsigned& out) {
+        if (pos_ + 4 > s_.size()) { error_ = "bad unicode"; return false; }
+        unsigned v = 0;
+        for (int i = 0; i < 4; i++) {
+            char h = s_[pos_++];
+            v <<= 4;
+            if (h >= '0' && h <= '9') v |= (h - '0');
+            else if (h >= 'a' && h <= 'f') v |= (h - 'a' + 10);
+            else if (h >= 'A' && h <= 'F') v |= (h - 'A' + 10);
+            else { error_ = "bad hex"; return false; }
+        }
+        out = v;
+        return true;
+    }
+
     ValuePtr parse_string() {
         auto v = std::make_shared<Value>();
         v->type = Value::String;
@@ -169,32 +178,15 @@ private:
                     case 't': out += '\t'; break;
                     case 'u': {
                         unsigned cp = 0;
-                        if (pos_ + 4 > s_.size()) { error_ = "bad unicode"; return nullptr; }
-                        for (int i = 0; i < 4; i++) {
-                            char h = s_[pos_++];
-                            cp <<= 4;
-                            if (h >= '0' && h <= '9') cp |= (h - '0');
-                            else if (h >= 'a' && h <= 'f') cp |= (h - 'a' + 10);
-                            else if (h >= 'A' && h <= 'F') cp |= (h - 'A' + 10);
-                            else { error_ = "bad hex"; return nullptr; }
-                        }
-                        // UTF-16 surrogate pair -> non-BMP codepoint (e.g. emoji).
+                        if (!read_hex4(cp)) return nullptr;
                         if (cp >= 0xD800 && cp <= 0xDBFF &&
                             pos_ + 6 <= s_.size() && s_[pos_] == '\\' && s_[pos_+1] == 'u') {
                             pos_ += 2;
                             unsigned lo = 0;
-                            for (int i = 0; i < 4; i++) {
-                                char h = s_[pos_++];
-                                lo <<= 4;
-                                if (h >= '0' && h <= '9') lo |= (h - '0');
-                                else if (h >= 'a' && h <= 'f') lo |= (h - 'a' + 10);
-                                else if (h >= 'A' && h <= 'F') lo |= (h - 'A' + 10);
-                                else { error_ = "bad hex"; return nullptr; }
-                            }
-                            if (lo >= 0xDC00 && lo <= 0xDFFF)
-                                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
-                            else
-                                cp = 0xFFFD;
+                            if (!read_hex4(lo)) return nullptr;
+                            cp = (lo >= 0xDC00 && lo <= 0xDFFF)
+                                ? 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+                                : 0xFFFD;
                         } else if (cp >= 0xD800 && cp <= 0xDBFF) {
                             cp = 0xFFFD;
                         }

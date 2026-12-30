@@ -33,7 +33,7 @@ echo "[*] Compiling PxbQL.mm + pxb core ..."
 clang++ -std=c++17 -O2 -fobjc-arc \
   -I"$CORE" -I"$(dirname "$STB_H")" -I"$(dirname "$MINIZ_H")" \
   "$HERE/PxbQL.mm" \
-  "$CORE/gzip.cpp" "$CORE/image.cpp" "$CORE/fileutil.cpp" "$CORE/pxb_reader.cpp" \
+  "$CORE/gzip.cpp" "$CORE/image.cpp" "$CORE/fileutil.cpp" "$CORE/pxb_reader.cpp" "$CORE/pxb_voxel.cpp" \
   "$MINIZ_C" \
   -framework QuickLook -framework Cocoa -framework CoreGraphics \
   -o "$MACOS_DIR/PxbQL"

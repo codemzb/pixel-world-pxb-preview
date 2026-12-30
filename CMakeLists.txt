@@ -53,11 +53,33 @@ else()
   FetchContent_Declare(
     sdl3
     GIT_REPOSITORY https://github.com/libsdl-org/SDL.git
-    GIT_TAG release-3.2.0
+    GIT_TAG release-3.4.14
   )
-  set(SDL_SHARED OFF CACHE BOOL "" FORCE)
-  set(SDL_STATIC ON  CACHE BOOL "" FORCE)
-  set(SDL_TEST    OFF CACHE BOOL "" FORCE)
+  set(SDL_SHARED       OFF CACHE BOOL "" FORCE)
+  set(SDL_STATIC       ON  CACHE BOOL "" FORCE)
+  set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
+  set(SDL_TESTS        OFF CACHE BOOL "" FORCE)
+  set(SDL_EXAMPLES     OFF CACHE BOOL "" FORCE)
+  set(SDL_VIDEO        ON  CACHE BOOL "" FORCE)
+  set(SDL_OPENGL       ON  CACHE BOOL "" FORCE)
+  set(SDL_AUDIO        OFF CACHE BOOL "" FORCE)
+  set(SDL_RENDER       OFF CACHE BOOL "" FORCE)
+  set(SDL_GPU          OFF CACHE BOOL "" FORCE)
+  set(SDL_VULKAN       OFF CACHE BOOL "" FORCE)
+  set(SDL_DIRECTX      OFF CACHE BOOL "" FORCE)
+  set(SDL_OPENGLES     OFF CACHE BOOL "" FORCE)
+  set(SDL_JOYSTICK     OFF CACHE BOOL "" FORCE)
+  set(SDL_HAPTIC       OFF CACHE BOOL "" FORCE)
+  set(SDL_HIDAPI       OFF CACHE BOOL "" FORCE)
+  set(SDL_POWER        OFF CACHE BOOL "" FORCE)
+  set(SDL_SENSOR       OFF CACHE BOOL "" FORCE)
+  set(SDL_CAMERA       OFF CACHE BOOL "" FORCE)
+  set(SDL_TRAY         OFF CACHE BOOL "" FORCE)
+  set(SDL_DIALOG       OFF CACHE BOOL "" FORCE)
+  set(SDL_OFFSCREEN    OFF CACHE BOOL "" FORCE)
+  set(SDL_DUMMYVIDEO   OFF CACHE BOOL "" FORCE)
+  set(SDL_DUMMYAUDIO   OFF CACHE BOOL "" FORCE)
+  set(SDL_DISKAUDIO    OFF CACHE BOOL "" FORCE)
   FetchContent_MakeAvailable(sdl3)
   set(PXB_SDL_TARGET SDL3::SDL3-static)
 endif()
@@ -77,14 +99,14 @@ set(IMGUI_SOURCES
 set(APP_SOURCES
   src/main.cpp
   src/core/gzip.cpp
-  src/core/gzip_partial.cpp
-  src/core/pxb_meta.cpp
   src/core/pxb_cache.cpp
   src/core/image.cpp
   src/core/fileutil.cpp
   src/core/pxb_reader.cpp
+  src/core/pxb_voxel.cpp
   src/app/renderer.cpp
   src/app/gl_loader.cpp
+  src/app/voxel_gl.cpp
   src/app/app.cpp
   src/app/ui.cpp
   src/app/regutil.cpp
@@ -92,7 +114,6 @@ set(APP_SOURCES
   src/app/settings.cpp
   src/app/theme.cpp
   ${TP}/miniz/miniz.c
-  ${TP}/miniz/miniz_tdef.c
   ${TP}/miniz/miniz_tinfl.c
 )
 
@@ -121,7 +142,34 @@ target_link_libraries(pxb-preview PRIVATE ${PXB_SDL_TARGET})
 # SDL_TRUE/SDL_FALSE; SDL3 only provides them when SDL_ENABLE_OLD_NAMES is
 # defined (otherwise SDL_oldnames.h turns them into intentional errors). Re-
 # evaluate this define whenever the vendored imgui is upgraded.
-target_compile_definitions(pxb-preview PRIVATE SDL_ENABLE_OLD_NAMES)
+# IMGUI_DISABLE_DEFAULT_FILE_FUNCTIONS is intentionally NOT set because
+# AddFontFromFileTTF() needs ImFileLoadToMemory().
+target_compile_definitions(pxb-preview PRIVATE
+  SDL_ENABLE_OLD_NAMES
+  MINIZ_NO_ARCHIVE_APIS
+  MINIZ_NO_DEFLATE_APIS
+  MINIZ_NO_STDIO
+  MINIZ_NO_TIME
+  STBI_ONLY_PNG
+  STBI_NO_STDIO
+  IMGUI_DISABLE_DEMO_WINDOWS
+  IMGUI_DISABLE_DEBUG_TOOLS
+  IMGUI_DISABLE_OBSOLETE_FUNCTIONS
+)
+
+# Size optimization for Release builds (guard COMPILE_LANGUAGE so windres/RC
+# never receives compiler flags). Omit -flto: GCC 16.2 MinGW ICEs in LTO
+# (binds_to_current_def_p at symtab.cc:2611); --gc-sections already trims dead code.
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(pxb-preview PRIVATE
+    $<$<AND:$<CONFIG:Release>,$<OR:$<COMPILE_LANGUAGE:C>,$<COMPILE_LANGUAGE:CXX>>>:-Os;-ffunction-sections;-fdata-sections>
+    $<$<COMPILE_LANGUAGE:CXX>:-fno-rtti>)
+  if(APPLE)
+    target_link_options(pxb-preview PRIVATE $<$<CONFIG:Release>:-Wl,-dead_strip>)
+  else()
+    target_link_options(pxb-preview PRIVATE $<$<CONFIG:Release>:-Wl,--gc-sections,-s>)
+  endif()
+endif()
 
 # GL: resolved at runtime; link the system GL only where the loader's
 # GetProcAddress fallback needs it (Windows opengl32 provides GL 1.1 symbols).

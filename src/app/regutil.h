@@ -42,8 +42,7 @@ struct RegState {
 RegState query_pxb_registration();
 
 // Locate PxbThumbnailHandler.dll: exe dir first, then exe-dir\build_thumb,
-// then up to 3 parent levels (mirrors the old install.bat layout rules).
-// Returns empty if not found.
+// then up to 3 parent levels. Returns empty if not found.
 std::string thumbnail_dll_path();
 
 // True when this process holds an elevated (administrator) token.

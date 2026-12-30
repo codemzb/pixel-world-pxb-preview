@@ -7,7 +7,7 @@
 // That RGBA is converted to an HBITMAP via GDI. No extra imaging libraries are
 // required (stb_image decodes the PNG, miniz decodes gzip).
 //
-// Build as a 64-bit COM DLL and register with regsvr32 (see install.bat).
+// Build as a 64-bit COM DLL and register via pxb-preview.exe (or regsvr32).
 //
 // MinGW's uuid static lib does not ship IID_IThumbnailProvider, so we define
 // the GUIDs locally via INITGUID (and must NOT link -luuid to avoid duplicate
@@ -88,10 +88,11 @@ public:
         auto bytes = ReadStream();
         if (bytes.empty()) return E_FAIL;
 
-        pxb::RgbaImage img = pxb::read_thumbnail_memory(bytes);
+        int req = cx ? (int)cx : 256;
+        pxb::RgbaImage img = pxb::read_thumbnail_memory(bytes, req);
         if (img.empty()) return E_FAIL;
 
-        HBITMAP hbmp = RgbaToHBITMAP(img, cx);
+        HBITMAP hbmp = RgbaToHBITMAP(img);
         if (!hbmp) return E_FAIL;
         *phbmp = hbmp;
         return S_OK;
@@ -121,26 +122,17 @@ private:
         return out;
     }
 
-    // Convert RGBA -> 32bpp HBITMAP, scaling down to fit within cx.
-    static HBITMAP RgbaToHBITMAP(const pxb::RgbaImage& img, UINT cx) {
-        int w = img.width, h = img.height;
-        if (cx && (w > (int)cx || h > (int)cx)) {
-            float s = (float)cx / (float)(w > h ? w : h);
-            w = (int)(w * s + 0.5f);
-            h = (int)(h * s + 0.5f);
-            if (w < 1) w = 1;
-            if (h < 1) h = 1;
-        }
-        BITMAPINFOHEADER bi = {0};
-        bi.biSize = sizeof(BITMAPINFOHEADER);
-        bi.biWidth = w;
-        bi.biHeight = -h;            // top-down
-        bi.biPlanes = 1;
-        bi.biBitCount = 32;
-        bi.biCompression = BI_RGB;
-
-        BITMAPINFO bmi = {0};
-        bmi.bmiHeader = bi;
+    // Convert RGBA -> 32bpp top-down BGRA HBITMAP (read_thumbnail_memory
+    // already fitted the image to the requested square edge).
+    static HBITMAP RgbaToHBITMAP(const pxb::RgbaImage& img) {
+        const int w = img.width, h = img.height;
+        BITMAPINFO bmi = {};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = w;
+        bmi.bmiHeader.biHeight = -h;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
 
         void* bits = nullptr;
         HDC hdc = GetDC(nullptr);
@@ -148,21 +140,16 @@ private:
         ReleaseDC(nullptr, hdc);
         if (!hbmp || !bits) return nullptr;
 
-        // Nearest-neighbor scale from source to (w,h), BGRA for GDI.
         const uint8_t* src = img.pixels.data();
-        int sw = img.width, sh = img.height;
         uint8_t* dst = (uint8_t*)bits;
-        for (int y = 0; y < h; y++) {
-            int sy = (h == sh) ? y : (int)((y * (long long)sh) / h);
-            for (int x = 0; x < w; x++) {
-                int sx = (w == sw) ? x : (int)((x * (long long)sw) / w);
-                const uint8_t* p = src + ((size_t)sy * sw + sx) * 4;
-                uint8_t* d = dst + ((size_t)y * w + x) * 4;
-                d[0] = p[2];  // B
-                d[1] = p[1];  // G
-                d[2] = p[0];  // R
-                d[3] = p[3];  // A
-            }
+        const size_t n = (size_t)w * (size_t)h;
+        for (size_t i = 0; i < n; ++i) {
+            const uint8_t* p = src + i * 4;
+            uint8_t* d = dst + i * 4;
+            d[0] = p[2];  // B
+            d[1] = p[1];  // G
+            d[2] = p[0];  // R
+            d[3] = p[3];  // A
         }
         return hbmp;
     }

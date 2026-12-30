@@ -9,24 +9,15 @@
 #import <Cocoa/Cocoa.h>
 
 #include <vector>
-#include <fstream>
+#include "fileutil.h"
 #include "pxb_reader.h"
 
 static std::vector<uint8_t> ReadFile(CFURLRef url) {
-    std::vector<uint8_t> out;
-    if (!url) return out;
+    if (!url) return {};
     char path[4096];
     if (!CFURLGetFileSystemRepresentation(url, true, (UInt8*)path, sizeof(path)))
-        return out;
-    std::ifstream f(path, std::ios::binary);
-    if (!f) return out;
-    f.seekg(0, std::ios::end);
-    std::streamoff sz = f.tellg();
-    f.seekg(0, std::ios::beg);
-    if (sz <= 0) return out;
-    out.resize((size_t)sz);
-    f.read((char*)out.data(), sz);
-    return out;
+        return {};
+    return pxb::read_file_bytes(path);
 }
 
 static CGImageRef CreatePxbCGImage(CFURLRef url) {

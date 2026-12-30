@@ -1,6 +1,6 @@
 # CI for PXB Preview.
 #
-# Windows is the verified, fully-packaged path: MinGW build + NSIS installer +
+# Windows is the verified, fully-packaged path: MinGW build + Inno Setup 6 installer +
 # portable zip (scripts/package_windows.ps1). Linux/macOS only build the app
 # and are allowed to fail — the cross-platform code and packaging scripts
 # exist but have not been field-verified on real machines (AGENTS.md §9).
@@ -42,18 +42,46 @@ jobs:
             mingw-w64-x86_64-cmake
             mingw-w64-x86_64-ninja
 
-      - name: Fetch SDL3 (prebuilt from SDL releases; never committed)
-        shell: pwsh
-        run: ./scripts/fetch_sdl3.ps1
+      - name: Cache slim static SDL3
+        id: cache-sdl3
+        uses: actions/cache@v4
+        with:
+          path: external/SDL3-slim
+          key: sdl3-slim-3.4.14-mingw64-v1
+
+      - name: Build slim static SDL3 (VIDEO + OpenGL only)
+        if: steps.cache-sdl3.outputs.cache-hit != 'true'
+        shell: msys2 {0}
+        run: |
+          set -e
+          curl -fsSL -o sdl3.tar.gz \
+            https://github.com/libsdl-org/SDL/releases/download/release-3.4.14/SDL3-3.4.14.tar.gz
+          tar xf sdl3.tar.gz
+          cmake -S SDL3-3.4.14 -B sdl3-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_FLAGS_RELEASE="-Os -DNDEBUG -ffunction-sections -fdata-sections" \
+            -DCMAKE_INSTALL_PREFIX="$(pwd -W)/external/SDL3-slim" \
+            -DSDL_SHARED=OFF -DSDL_STATIC=ON -DSDL_TEST_LIBRARY=OFF \
+            -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF \
+            -DSDL_VIDEO=ON -DSDL_OPENGL=ON \
+            -DSDL_AUDIO=OFF -DSDL_RENDER=OFF -DSDL_GPU=OFF -DSDL_VULKAN=OFF \
+            -DSDL_DIRECTX=OFF -DSDL_OPENGLES=OFF -DSDL_JOYSTICK=OFF \
+            -DSDL_HAPTIC=OFF -DSDL_HIDAPI=OFF -DSDL_POWER=OFF -DSDL_SENSOR=OFF \
+            -DSDL_CAMERA=OFF -DSDL_TRAY=OFF -DSDL_DIALOG=OFF -DSDL_OFFSCREEN=OFF \
+            -DSDL_DUMMYVIDEO=OFF -DSDL_DUMMYAUDIO=OFF -DSDL_DISKAUDIO=OFF
+          cmake --build sdl3-build --parallel
+          cmake --install sdl3-build
+          rm -rf sdl3.tar.gz SDL3-3.4.14 sdl3-build
 
       - name: Build app + thumbnail DLL
         shell: msys2 {0}
         run: |
           set -e
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-                -DCMAKE_PREFIX_PATH="$(pwd -W)/external/SDL3"
+                -DCMAKE_PREFIX_PATH="$(pwd -W)/external/SDL3-slim"
           cmake --build build
-          cmake -S integrations/windows/PxbThumbnailHandler -B build_thumb -G Ninja
+          cmake -S integrations/windows/PxbThumbnailHandler -B build_thumb -G Ninja \
+                -DCMAKE_BUILD_TYPE=Release
           cmake --build build_thumb
           # Both binaries import libwinpthread-1.dll dynamically (objdump-verified);
           # stage it from the exact toolchain that built them for the packager.
@@ -63,7 +91,11 @@ jobs:
       - name: Package (installer + portable zip)
         shell: pwsh
         run: |
-          choco install nsis -y --no-progress
+          if (-not (Get-Command iscc -ErrorAction SilentlyContinue) -and
+              -not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe") -and
+              -not (Test-Path "$env:ProgramFiles\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+          }
           ./scripts/package_windows.ps1
 
       - name: Upload artifacts
@@ -101,7 +133,15 @@ jobs:
           curl -L -o sdl3.tar.gz \
             https://github.com/libsdl-org/SDL/releases/download/release-3.4.14/SDL3-3.4.14.tar.gz
           tar xf sdl3.tar.gz
-          cmake -S SDL3-3.4.14 -B sdl3-build -DCMAKE_BUILD_TYPE=Release
+          cmake -S SDL3-3.4.14 -B sdl3-build -DCMAKE_BUILD_TYPE=Release \
+            -DSDL_SHARED=OFF -DSDL_STATIC=ON -DSDL_TEST_LIBRARY=OFF \
+            -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF \
+            -DSDL_VIDEO=ON -DSDL_OPENGL=ON \
+            -DSDL_AUDIO=OFF -DSDL_RENDER=OFF -DSDL_GPU=OFF -DSDL_VULKAN=OFF \
+            -DSDL_DIRECTX=OFF -DSDL_OPENGLES=OFF -DSDL_JOYSTICK=OFF \
+            -DSDL_HAPTIC=OFF -DSDL_HIDAPI=OFF -DSDL_POWER=OFF -DSDL_SENSOR=OFF \
+            -DSDL_CAMERA=OFF -DSDL_TRAY=OFF -DSDL_DIALOG=OFF -DSDL_OFFSCREEN=OFF \
+            -DSDL_DUMMYVIDEO=OFF -DSDL_DUMMYAUDIO=OFF -DSDL_DISKAUDIO=OFF
           cmake --build sdl3-build --parallel   # install 前必须先构建，否则 .so 不存在
           sudo cmake --install sdl3-build
 

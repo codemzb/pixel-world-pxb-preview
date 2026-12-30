@@ -9,8 +9,8 @@
 //
 #pragma once
 
-#include <string>
-#include <vector>
+#include <cstddef>
+#include <utility>
 
 namespace pxb {
 
@@ -28,11 +28,11 @@ enum class Str {
     AssocRegNotEffective, AssocThumbAdminNote,
     AssocUnregNotEffective, AssocHklmStillLingers, AssocHklmNeedsAdmin,
     AssocRegisterTitle, AssocUnregisterTitle,
-    AssocRegisterOk, AssocUnregisterOk, AssocFailPrefix, AssocNoElevation,
+    AssocRegisterOk, AssocUnregisterOk, AssocFailPrefix,
     // ---- panels ----
     PanelInfo, PanelFrames, PanelLayers,
     // ---- preview empty states / hints ----
-    EmptyNoFile1, EmptyNoFile2, EmptyNoFile3, EmptyNoPreview,
+    EmptyNoFile1, EmptyNoFile2, EmptyNoFile3, EmptyNoPreview, EmptyOpenBtn,
     ZoomFit,
     // ---- playback ----
     Play, Pause, Stop, FrameSliderFmt, FilmstripTooltip,
@@ -50,7 +50,7 @@ enum class Str {
     StatusReady, StatusNotPxb, StatusFailed, StatusLoadedFmt, StatusUnknownErr,
     StatusBarCacheFmt,
     // ---- about window ----
-    AboutTitle, AboutName, AboutVersionFmt, AboutHomepage, AboutOpenHomepage,
+    AboutTitle, AboutVersionFmt, AboutHomepage, AboutOpenHomepage,
     AboutCopyright, AboutAuthor, AboutLicense, LicenseValue,
     AboutPowered, AboutBuildFmt,
     AboutClose,
@@ -60,6 +60,12 @@ enum class Str {
     MenuView, MenuFileList, MenuInfoLayers, MenuMinimap, PanelMinimap,
     // ---- theme ----
     MenuTheme, ThemeSystem, ThemeDark, ThemeLight,
+    // ---- spatial 2.5D/3D viewer ----
+    ViewIso, ViewFront, ViewBack, ViewLeft, ViewRight, ViewTop,
+    ProjPersp, ProjOrtho, ShadeLit, ShadeFlat, GridToggle,
+    VoxelHint, MetaVoxels, MetaSourcePlane, LayersNoteSpatial,
+    Mode2D, Mode25D, Mode3D,
+    MenuMode2D, MenuMode25D, MenuMode3D, VoxelHint2D,
     // ---- placeholder (no document) ----
     Count_
 };
@@ -71,16 +77,15 @@ void set_lang(Lang l);
 // Look up the string for the active language. Never returns nullptr.
 const char* tr(Str s);
 
-// All Simplified-Chinese strings (for the font loader: every UI string the
-// language can produce must exist in the font atlas).
-std::vector<std::string> zh_strings();
+// All Simplified-Chinese UI strings (zero-allocation view into kZh for font atlas).
+std::pair<const char* const*, size_t> zh_strings();
 
 // Wide variant — only needed for the native file dialog filter on Windows.
 const wchar_t* trw(Str s);
 
 // App identity (used by the About window and the OS window title).
 inline constexpr const char* kAppName    = "PXB Preview";
-inline constexpr const char* kAppVersion = "0.0.2";
+inline constexpr const char* kAppVersion = "0.0.3";
 inline constexpr const char* kHomepage   = "https://px.mzb.one";
 
 // About-window fields that may need user confirmation before shipping.
