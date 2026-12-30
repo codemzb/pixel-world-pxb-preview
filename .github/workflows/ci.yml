@@ -30,24 +30,24 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Set up MinGW toolchain (MSYS2)
         uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: false
           install: >-
-            mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-cmake
-            mingw-w64-x86_64-ninja
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
 
       - name: Cache slim static SDL3
         id: cache-sdl3
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: external/SDL3-slim
-          key: sdl3-slim-3.4.14-mingw64-v1
+          key: sdl3-slim-3.4.14-ucrt64-v1
 
       - name: Build slim static SDL3 (VIDEO + OpenGL only)
         if: steps.cache-sdl3.outputs.cache-hit != 'true'
@@ -86,7 +86,7 @@ jobs:
           # Both binaries import libwinpthread-1.dll dynamically (objdump-verified);
           # stage it from the exact toolchain that built them for the packager.
           mkdir -p external/mingw-runtime
-          cp /mingw64/bin/libwinpthread-1.dll external/mingw-runtime/
+          cp /ucrt64/bin/libwinpthread-1.dll external/mingw-runtime/
 
       - name: Package (installer + portable zip)
         shell: pwsh
@@ -99,7 +99,7 @@ jobs:
           ./scripts/package_windows.ps1
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: pxb-preview-windows-x64
           path: |
@@ -115,7 +115,7 @@ jobs:
     timeout-minutes: 45
     continue-on-error: true   # cross-platform not yet field-verified
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Install toolchain + build SDL3 from source
         run: |
@@ -147,7 +147,7 @@ jobs:
 
       - name: Upload SDL3 configure logs on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: linux-sdl3-configure-logs
           path: |
@@ -161,12 +161,15 @@ jobs:
           cmake --build build
 
   macos:
-    if: github.event_name != 'push' || startsWith(github.ref, 'refs/tags/v')
-    runs-on: macos-latest
+    # GitHub hosted macOS arm64 池容量紧张时会在分配 runner 阶段直接 cancelled，
+    # 且绕过 continue-on-error: true 把 PR/tag CI 整体标红；macOS 产物暂不随 Release
+    # 分发，改为手动 workflow_dispatch 触发，并使用容量独立的 macos-15-intel。
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-15-intel
     timeout-minutes: 45
     continue-on-error: true   # cross-platform not yet field-verified
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Install toolchain + SDL3
         run: brew install sdl3 cmake ninja
@@ -183,7 +186,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Download Windows artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: pxb-preview-windows-x64
           path: artifact
@@ -194,7 +197,7 @@ jobs:
           sha256sum * > SHA256SUMS.txt
 
       - name: Attach to GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           fail_on_unmatched_files: true
           body: |

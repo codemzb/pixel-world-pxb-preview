@@ -5,7 +5,7 @@
 | 依赖 | 说明 |
 |------|------|
 | **CMake** 3.16+ | 任意后端（CI 与本文档均以 Ninja 为例） |
-| **C++17 编译器** | Windows 推荐 MinGW-w64（GCC 13+，CI 用 MSYS2 mingw64）；Linux/macOS 用系统 GCC/Clang（未实机验证） |
+| **C++17 编译器** | Windows 推荐 MinGW-w64（GCC 13+，CI 用 MSYS2 UCRT64）；Linux/macOS 用系统 GCC/Clang（未实机验证） |
 | **SDL3** | 唯一外部二进制依赖，**不入仓库**，见下节 |
 | **Inno Setup 6** | 仅生成 Windows 安装包时需要（CI 优先使用预装版本，缺失时由 choco 安装） |
 

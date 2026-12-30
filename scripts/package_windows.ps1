@@ -57,9 +57,12 @@ if ($MingwBin) {
     $pthreadCandidates += (Join-Path $MingwBin "libwinpthread-1.dll")
 }
 $pthreadCandidates += (Join-Path $root "external\mingw-runtime\libwinpthread-1.dll")
+$pthreadCandidates += "C:\msys64\ucrt64\bin\libwinpthread-1.dll"
+$pthreadCandidates += "C:\tools\msys64\ucrt64\bin\libwinpthread-1.dll"
 $pthreadCandidates += "C:\msys64\mingw64\bin\libwinpthread-1.dll"
 $pthreadCandidates += "C:\tools\msys64\mingw64\bin\libwinpthread-1.dll"
 if ($env:RUNNER_TEMP) {
+    $pthreadCandidates += (Join-Path $env:RUNNER_TEMP "msys64\ucrt64\bin\libwinpthread-1.dll")
     $pthreadCandidates += (Join-Path $env:RUNNER_TEMP "msys64\mingw64\bin\libwinpthread-1.dll")
 }
 $pthread = Resolve-First $pthreadCandidates `
