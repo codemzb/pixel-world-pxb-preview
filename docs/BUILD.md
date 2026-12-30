@@ -7,7 +7,7 @@
 | **CMake** 3.16+ | 任意后端（CI 与本文档均以 Ninja 为例） |
 | **C++17 编译器** | Windows 推荐 MinGW-w64（GCC 13+，CI 用 MSYS2 mingw64）；Linux/macOS 用系统 GCC/Clang（未实机验证） |
 | **SDL3** | 唯一外部二进制依赖，**不入仓库**，见下节 |
-| **NSIS 3.0+** | 仅生成 Windows 安装包时需要（CI 由 choco 安装） |
+| **Inno Setup 6** | 仅生成 Windows 安装包时需要（CI 优先使用预装版本，缺失时由 choco 安装） |
 
 所有其余第三方库（Dear ImGui、stb、miniz）已 vendor 进 `thirdparty/`，构建无需联网、可复现。
 
@@ -15,7 +15,14 @@
 
 ## 获取 SDL3
 
-**Windows（推荐脚本）：**
+**Windows（推荐：裁剪静态 SDL3，仅保留 VIDEO+OpenGL，省去 `SDL3.dll`）：**
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build_sdl3_slim.ps1
+# 从源码编静态库 → external/SDL3-slim/（gitignored）
+```
+
+如需快速开发跳过源码编译，也可拉官方预编译动态版（打包体积更大）：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\fetch_sdl3.ps1
@@ -46,12 +53,12 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
 cmake --build build
 ```
 
-产物：`build/pxb-preview.exe`（动态依赖 `SDL3.dll` 与 MinGW 运行时 `libwinpthread-1.dll`；libstdc++/libgcc 静态链接）。
+产物：`build/pxb-preview.exe`（推荐静态 SDL3 下仅动态依赖 `libwinpthread-1.dll`；若用动态 SDL3 则另需 `SDL3.dll`；libstdc++/libgcc 静态链接）。
 
 ### 缩略图处理器（Windows，可选）
 
 ```bash
-cmake -S integrations/windows/PxbThumbnailHandler -B build_thumb -G Ninja
+cmake -S integrations/windows/PxbThumbnailHandler -B build_thumb -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build_thumb
 ```
 
@@ -71,8 +78,8 @@ powershell -ExecutionPolicy Bypass -File scripts\package_windows.ps1
 
 ```
 dist/windows/
-  pxb-preview-<版本>-win64/                便携目录（exe + DLL + icon + README）
-  pxb-preview-<版本>-win64-setup.exe       NSIS 安装包
+  pxb-preview-<版本>-win64/                便携目录（exe + 缩略图 DLL + winpthread + README；静态 SDL3 不含 SDL3.dll，Windows 不含 icon.png）
+  pxb-preview-<版本>-win64-setup.exe       Inno Setup 6 安装包（固实 LZMA2 压缩）
   pxb-preview-<版本>-win64-portable.zip    便携 zip（内含同名目录）
 ```
 
@@ -89,7 +96,7 @@ Linux / macOS 的打包脚本（deb / AppImage / dmg）同样从 `kAppVersion` �
 
 `.github/workflows/ci.yml`：
 
-- **Windows**：MSYS2 MinGW 构建 + 官方 SDL3 预编译包 + choco NSIS 打包，上传 artifact。
+- **Windows**：MSYS2 MinGW 构建（缓存裁剪静态 SDL3）+ Release 缩略图 DLL + Inno Setup 6（固实 LZMA2）打包，上传 artifact。
 - **Linux / macOS**：尽力而为的构建作业（`continue-on-error`），失败不影响 Windows 产物与发版。
 - **发版**：推送 `v*` tag 自动创建 GitHub Release 并附安装包、便携 zip 与 SHA256SUMS。
 
@@ -110,9 +117,9 @@ git tag v0.0.1 && git push origin main v0.0.1
 |------|------|
 | CMake 找不到 SDL3 | `-DCMAKE_PREFIX_PATH` 指向 SDL3 安装前缀（含 `lib/cmake/SDL3` 的目录）；Windows 可先跑 `scripts\fetch_sdl3.ps1` |
 | Ninja 报 "no work to do" 但行为像旧代码 | 文件系统 mtime 粒度问题：`touch` 改动的源文件强制重编；**打包前务必确认 exe 时间戳已更新** |
-| 找不到 makensis | 安装 [NSIS](https://nsis.sourceforge.io/)，或让打包脚本自动探测（`C:\Program Files (x86)\NSIS\makensis.exe`） |
+| 找不到 ISCC.exe | 安装 [Inno Setup 6](https://jrsoftware.org/isinfo.php)，或通过 `-Iscc <ISCC.exe 路径>` 指定 |
 | 启动报缺 `SDL3.dll` / `libwinpthread-1.dll` | 产物旁需这两个 DLL；用 `scripts\package_windows.ps1` 组装的 dist 目录即自带 |
-| 手动 makensis 报找不到输入文件 | 不要手动调用；脚本以绝对路径 `/D` 注入全部输入。手动兜底时必须显式传 `/DSOURCE_DIR /DASSETS_DIR /DPROJECT_ROOT /DOUT_FILE /DAPP_VERSION` |
+| 手动调用 ISCC 报找不到输入文件 | 不要手动调用；脚本以绝对路径 `/D` 注入全部输入。手动兜底时必须显式传 `/DAppVersion /DSourceDir /DAssetsDir /DProjectRoot /DOutputDir /DOutputBaseFilename` |
 
 ---
 

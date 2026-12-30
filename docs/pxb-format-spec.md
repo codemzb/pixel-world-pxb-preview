@@ -131,7 +131,7 @@ PNG IHDR：宽/高 = `scene.size`，色类型 6（RGBA），位深 8。这些 PN
 
 ```
 file_bytes
-  └─ gzip_decompress  ─►  payload[]
+  └─ GzipInflater  ─►  payload[]
         ├─ 校验 magic == "PXB1"
         ├─ 读 version_major/minor(u16 LE)、json_length(u64 LE)
         ├─ JSON = payload[16 : 16+json_length]  → 解析 schema

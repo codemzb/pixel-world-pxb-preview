@@ -51,14 +51,12 @@ pxb-preview/
 │  ├─ main.cpp                # 入口；--register/--unregister headless 模式（UAC 子进程，纯 Win32 + MessageBox）
 │  ├─ core/                   # 与平台/图形无关的纯逻辑层（被主程序与三平台缩略图器复用）
 │  │  ├─ pxb_format.h         # 格式常量、结构体定义（RgbaImage/SceneInfo/FrameInfo/PxbDocument）
-│  │  ├─ gzip.h/.cpp          # gzip 解压：自解析 gzip 头 → miniz 原始 inflate（保持对构建配置不敏感）
-│  │  ├─ gzip_partial.h/.cpp  # 增量/部分解压（流式预览用）
-│  │  ├─ image.h/.cpp         # PNG→RGBA32（stb_image）
+│  │  ├─ gzip.h/.cpp          # gzip 头校验 + GzipInflater 增量解压（miniz 原始 inflate）
+│  │  ├─ image.h/.cpp         # PNG→RGBA32（stb_image）+ fit_square_nearest
 │  │  ├─ json_min.h           # 极简 JSON 解析（仅本格式子集，零第三方依赖）
-│  │  ├─ fileutil.h/.cpp      # 跨平台目录列举/路径工具（含 UTF-8 路径辅助）
-│  │  ├─ pxb_meta.h/.cpp      # 元数据懒读取（列表/缩略图路径）
-│  │  ├─ pxb_cache.h/.cpp     # 解析结果缓存（内容指纹 key、LRU）
-│  │  ├─ pxb_reader.h/.cpp    # 总装配：解压→解析头/JSON→按 preview_table 抽帧/缩略图→扫描图层名
+│  │  ├─ fileutil.h/.cpp      # 跨平台目录列举/路径/exe 路径工具（UTF-8 路径辅助）
+│  │  ├─ pxb_cache.h/.cpp     # 缩略图缓存（内容指纹 key、LRU）
+│  │  ├─ pxb_reader.h/.cpp    # 总装配：全量解析 + 懒读取缩略图（含 texture_table 回退）
 │  │  └─ pxb_reg_contract.h   # ★文件关联契约（CLSID/ProgID/shellex 键）唯一权威
 │  └─ app/                    # 表现层（依赖 SDL3/ImGui）
 │     ├─ renderer.h/.cpp      # SDL3+OpenGL3+ImGui 后端；DPI 感知；纹理上传（缓存+清理）；主循环帧
@@ -88,7 +86,7 @@ pxb-preview/
 
 ```
 文件(.pxb)
-  → gzip_decompress: 解析 gzip 头 → miniz 原始 inflate
+  → GzipInflater: 解析 gzip 头 → miniz 原始 inflate
   → pxb_reader::read_pxb
        ├─ 头部校验 / 版本（PXB1 / u16 LE 版本 / u64 LE json_length）
        ├─ JSON 元数据（尺寸、调色板标识、preview_table）—— 数值字段用 as_int/as_number 读取
@@ -170,6 +168,6 @@ pxb-preview/
 | 打包脚本 | `scripts/{fetch_sdl3.ps1, package_windows.ps1}` |
 | CI | `.github/workflows/ci.yml` |
 | 文档 | `docs/pxb-format-spec.md`、`docs/architecture.md`、`docs/BUILD.md`、`README.md`、`AGENTS.md` |
-| Windows 集成 | `integrations/windows/{package.nsi, PxbThumbnailHandler/*}` |
+| Windows 集成 | `integrations/windows/{package.iss, ChineseSimplified.isl, PxbThumbnailHandler/*}` |
 | macOS 集成 | `integrations/macos/{Info.plist, quicklook/*}` |
 | Linux 集成 | `integrations/linux/{pxb-preview.desktop, application-x-pxb.xml, pxb.thumbnailer, pxb_thumbnailer.cpp, install.sh, build_appimage.sh, build_deb.sh}` |
